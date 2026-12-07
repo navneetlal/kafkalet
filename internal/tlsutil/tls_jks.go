@@ -1,6 +1,7 @@
 package tlsutil
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -10,39 +11,63 @@ import (
 	"strings"
 )
 
-// ConvertTruststoreToPEM converts a JKS or PKCS12 truststore to PEM format.
-// It uses the Java keytool command if available, otherwise falls back to openssl.
-// Returns the path to a temporary PEM file that should be cleaned up after use.
-func ConvertTruststoreToPEM(truststorePath, truststorePassword string) (string, error) {
-	if truststorePath == "" {
-		return "", nil
-	}
+// passwordEnv is the environment variable the truststore password is handed
+// to keytool/openssl in. Command-line arguments are visible to every local
+// user (ps); a process's environment is only readable by its owner.
+const passwordEnv = "KAFKALET_TRUSTSTORE_PASSWORD"
 
+// LoadTruststore reads the certificates of a JKS or PKCS12 truststore into a
+// cert pool. It uses the Java keytool if available, otherwise (PKCS12 only)
+// openssl. Everything stays in memory: no temporary files are written.
+func LoadTruststore(truststorePath, truststorePassword string) (*x509.CertPool, error) {
+	pemData, err := TruststoreToPEM(truststorePath, truststorePassword)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemData) {
+		return nil, fmt.Errorf("no valid certificates in truststore %s", truststorePath)
+	}
+	return pool, nil
+}
+
+// TruststoreToPEM converts a JKS or PKCS12 truststore to PEM-encoded
+// certificates, in memory.
+func TruststoreToPEM(truststorePath, truststorePassword string) ([]byte, error) {
+	if truststorePath == "" {
+		return nil, fmt.Errorf("truststore path is required")
+	}
 	if truststorePassword == "" {
-		return "", fmt.Errorf("truststore password is required")
+		return nil, fmt.Errorf("truststore password is required")
 	}
 
 	ext := strings.ToLower(filepath.Ext(truststorePath))
 
 	// Try keytool first (works with JKS and PKCS12)
-	pemPath, err := convertWithKeytool(truststorePath, truststorePassword)
+	pemData, err := convertWithKeytool(truststorePath, truststorePassword)
 	if err == nil {
-		return pemPath, nil
+		return pemData, nil
 	}
 
 	// Fall back to openssl (works with PKCS12)
 	if ext == ".p12" || ext == ".pkcs12" {
-		pemPath, err = convertWithOpenSSL(truststorePath, truststorePassword)
+		pemData, err = convertWithOpenSSL(truststorePath, truststorePassword)
 		if err == nil {
-			return pemPath, nil
+			return pemData, nil
 		}
 	}
 
-	return "", fmt.Errorf("failed to convert truststore: %w", err)
+	return nil, fmt.Errorf("failed to convert truststore: %w", err)
+}
+
+// withPassword runs cmd with the truststore password in its environment.
+func withPassword(cmd *exec.Cmd, password string) *exec.Cmd {
+	cmd.Env = append(os.Environ(), passwordEnv+"="+password)
+	return hideConsoleWindow(cmd)
 }
 
 // convertWithKeytool uses Java keytool to export certificates from truststore.
-func convertWithKeytool(truststorePath, password string) (string, error) {
+func convertWithKeytool(truststorePath, password string) ([]byte, error) {
 	// Detect truststore type
 	storeType := "JKS"
 	ext := strings.ToLower(filepath.Ext(truststorePath))
@@ -50,113 +75,78 @@ func convertWithKeytool(truststorePath, password string) (string, error) {
 		storeType = "PKCS12"
 	}
 
-	// Check for empty password
-	if password == "" {
-		return "", fmt.Errorf("truststore password is not specified")
-	}
-
-	// Create temp directory for certificates
-	tempDir, err := os.MkdirTemp("", "kafkalet-truststore-*")
-	if err != nil {
-		return "", fmt.Errorf("create temp dir: %w", err)
-	}
-
 	// List all aliases in the truststore
-	listCmd := hideConsoleWindow(exec.Command("keytool", "-list", "-keystore", truststorePath, "-storepass", password, "-storetype", storeType))
+	listCmd := withPassword(exec.Command("keytool", "-list", "-keystore", truststorePath,
+		"-storepass:env", passwordEnv, "-storetype", storeType), password)
 	output, err := listCmd.CombinedOutput()
 	if err != nil {
-		os.RemoveAll(tempDir)
 		outputStr := string(output)
 		if strings.Contains(outputStr, "password") || strings.Contains(outputStr, "Keystore was tampered") {
-			return "", fmt.Errorf("incorrect truststore password")
+			return nil, fmt.Errorf("incorrect truststore password")
 		}
 		if strings.Contains(outputStr, "was not found") {
-			return "", fmt.Errorf("truststore file not found")
+			return nil, fmt.Errorf("truststore file not found")
 		}
-		return "", fmt.Errorf("truststore read error (check file and password)")
+		return nil, fmt.Errorf("truststore read error (check file and password)")
 	}
 
 	// Parse aliases from output
 	aliases := parseKeytoolAliases(string(output))
 	if len(aliases) == 0 {
-		os.RemoveAll(tempDir)
-		return "", fmt.Errorf("no certificates found in truststore")
+		return nil, fmt.Errorf("no certificates found in truststore")
 	}
 
 	// Export each certificate
-	var pemBlocks []*pem.Block
+	var out bytes.Buffer
 	for _, alias := range aliases {
-		certCmd := hideConsoleWindow(exec.Command("keytool", "-exportcert", "-keystore", truststorePath, "-storepass", password, "-storetype", storeType, "-alias", alias, "-rfc"))
+		certCmd := withPassword(exec.Command("keytool", "-exportcert", "-keystore", truststorePath,
+			"-storepass:env", passwordEnv, "-storetype", storeType, "-alias", alias, "-rfc"), password)
 		certOut, err := certCmd.Output()
 		if err != nil {
-			os.RemoveAll(tempDir)
-			return "", fmt.Errorf("certificate export error from truststore")
+			return nil, fmt.Errorf("certificate export error from truststore")
 		}
-
-		// Parse PEM blocks from certificate
-		for {
-			block, rest := pem.Decode(certOut)
-			if block == nil {
-				break
-			}
-			if block.Type == "CERTIFICATE" {
-				pemBlocks = append(pemBlocks, block)
-			}
-			certOut = rest
-		}
+		appendCertificates(&out, certOut)
 	}
 
-	if len(pemBlocks) == 0 {
-		os.RemoveAll(tempDir)
-		return "", fmt.Errorf("no valid certificates exported")
+	if out.Len() == 0 {
+		return nil, fmt.Errorf("no valid certificates exported")
 	}
-
-	// Write combined PEM file
-	pemPath := filepath.Join(tempDir, "truststore.pem")
-	pemFile, err := os.Create(pemPath)
-	if err != nil {
-		os.RemoveAll(tempDir)
-		return "", fmt.Errorf("create pem file: %w", err)
-	}
-	defer pemFile.Close()
-
-	for _, block := range pemBlocks {
-		if err := pem.Encode(pemFile, block); err != nil {
-			os.RemoveAll(tempDir)
-			return "", fmt.Errorf("encode pem: %w", err)
-		}
-	}
-
-	return pemPath, nil
+	return out.Bytes(), nil
 }
 
-// convertWithOpenSSL uses openssl to convert PKCS12 to PEM.
-func convertWithOpenSSL(truststorePath, password string) (string, error) {
-	// Check for empty password
-	if password == "" {
-		return "", fmt.Errorf("truststore password is not specified")
-	}
-
-	tempDir, err := os.MkdirTemp("", "kafkalet-truststore-*")
-	if err != nil {
-		return "", fmt.Errorf("create temp dir: %w", err)
-	}
-
-	pemPath := filepath.Join(tempDir, "truststore.pem")
-	
-	// openssl pkcs12 -in truststore.p12 -out truststore.pem -nodes -passin pass:password
-	cmd := hideConsoleWindow(exec.Command("openssl", "pkcs12", "-in", truststorePath, "-out", pemPath, "-nodes", "-passin", "pass:"+password))
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		os.RemoveAll(tempDir)
-		outputStr := string(output)
+// convertWithOpenSSL uses openssl to convert PKCS12 to PEM (written to stdout).
+func convertWithOpenSSL(truststorePath, password string) ([]byte, error) {
+	cmd := withPassword(exec.Command("openssl", "pkcs12", "-in", truststorePath, "-nokeys",
+		"-passin", "env:"+passwordEnv), password)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		outputStr := stderr.String()
 		if strings.Contains(outputStr, "password") || strings.Contains(outputStr, "incorrect") {
-			return "", fmt.Errorf("incorrect truststore password")
+			return nil, fmt.Errorf("incorrect truststore password")
 		}
-		return "", fmt.Errorf("truststore read error (check file and password)")
+		return nil, fmt.Errorf("truststore read error (check file and password)")
 	}
+	var out bytes.Buffer
+	appendCertificates(&out, stdout.Bytes())
+	if out.Len() == 0 {
+		return nil, fmt.Errorf("no valid certificates exported")
+	}
+	return out.Bytes(), nil
+}
 
-	return pemPath, nil
+// appendCertificates copies the CERTIFICATE blocks of data to out.
+func appendCertificates(out *bytes.Buffer, data []byte) {
+	for {
+		block, rest := pem.Decode(data)
+		if block == nil {
+			return
+		}
+		if block.Type == "CERTIFICATE" {
+			_ = pem.Encode(out, block)
+		}
+		data = rest
+	}
 }
 
 // parseKeytoolAliases extracts certificate aliases from keytool -list output.
@@ -181,7 +171,7 @@ func parseKeytoolAliases(output string) []string {
 	return aliases
 }
 
-// LoadTruststorePEM loads certificates from a PEM file (converted from truststore).
+// LoadTruststorePEM loads certificates from a PEM file (e.g. a CA certificate).
 func LoadTruststorePEM(pemPath string) (*x509.CertPool, error) {
 	pemData, err := os.ReadFile(pemPath)
 	if err != nil {

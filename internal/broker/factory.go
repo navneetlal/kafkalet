@@ -124,13 +124,9 @@ func buildTLS(cfg profile.TLSConfig) (*tls.Config, error) {
 
 	// Truststore takes precedence over CA cert
 	if cfg.TruststorePath != "" {
-		pemPath, err := tlsutil.ConvertTruststoreToPEM(cfg.TruststorePath, cfg.TruststorePassword)
+		pool, err := tlsutil.LoadTruststore(cfg.TruststorePath, cfg.TruststorePassword)
 		if err != nil {
 			return nil, fmt.Errorf("convert truststore: %w", err)
-		}
-		pool, err := tlsutil.LoadTruststorePEM(pemPath)
-		if err != nil {
-			return nil, err
 		}
 		tlsCfg.RootCAs = pool
 	} else if cfg.CACertPath != "" {

@@ -241,16 +241,14 @@ func buildTLS(cfg profile.TLSConfig) (*tls.Config, error) {
 
 	if cfg.TruststorePath != "" {
 		slog.Debug("converting schema registry truststore", "path", cfg.TruststorePath, "hasPassword", cfg.TruststorePassword != "")
-		pemPath, err := tlsutil.ConvertTruststoreToPEM(cfg.TruststorePath, cfg.TruststorePassword)
+		pool, err := tlsutil.LoadTruststore(cfg.TruststorePath, cfg.TruststorePassword)
 		if err != nil {
 			slog.Error("failed to convert truststore to PEM", "path", cfg.TruststorePath, "err", err)
 			return nil, fmt.Errorf("convert truststore (path=%s, hasPassword=%v): %w", cfg.TruststorePath, cfg.TruststorePassword != "", err)
 		}
-		slog.Debug("truststore converted successfully", "pemPath", pemPath)
-		cfg.CACertPath = pemPath
-	}
-
-	if cfg.CACertPath != "" {
+		slog.Debug("truststore loaded successfully")
+		tlsCfg.RootCAs = pool
+	} else if cfg.CACertPath != "" {
 		slog.Debug("loading CA cert from PEM", "path", cfg.CACertPath)
 		pool, err := tlsutil.LoadTruststorePEM(cfg.CACertPath)
 		if err != nil {
