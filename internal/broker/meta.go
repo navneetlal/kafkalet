@@ -2,11 +2,14 @@ package broker
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -164,9 +167,31 @@ func TestConnection(ctx context.Context, b profile.Broker, password string) erro
 	adm := kadm.NewClient(client)
 	_, err = adm.ApiVersions(ctx)
 	if err != nil {
-		return fmt.Errorf("broker unreachable: %w", err)
+		return classifyConnectError(err)
 	}
 	return nil
+}
+
+// classifyConnectError labels a connection failure by its cause, so a wrong
+// password is not reported as "broker unreachable". The original error is kept.
+func classifyConnectError(err error) error {
+	msg := strings.ToLower(err.Error())
+	var certErr *tls.CertificateVerificationError
+	var unknownCA x509.UnknownAuthorityError
+	var hostErr x509.HostnameError
+	switch {
+	case errors.Is(err, kerr.SaslAuthenticationFailed),
+		errors.Is(err, kerr.UnsupportedSaslMechanism),
+		errors.Is(err, kerr.IllegalSaslState),
+		strings.Contains(msg, "is sasl missing"): // franz-go: broker closed the connection, SASL required
+		return fmt.Errorf("authentication failed: %w", err)
+	case errors.As(err, &certErr), errors.As(err, &unknownCA), errors.As(err, &hostErr),
+		strings.Contains(msg, "tls: "), strings.Contains(msg, "x509: "),
+		strings.Contains(msg, "is tls misconfigured"), strings.Contains(msg, "tls alert record"):
+		return fmt.Errorf("TLS problem: %w", err)
+	default:
+		return fmt.Errorf("broker unreachable: %w", err)
+	}
 }
 
 // ListTopics fetches all topics with their partition counts.
@@ -334,11 +359,39 @@ func ResetConsumerGroup(ctx context.Context, client *kgo.Client, topic, groupID,
 		return fmt.Errorf("no partitions found for topic %q", topic)
 	}
 
+	// The broker rejects offset commits from outside an active group with
+	// UNKNOWN_MEMBER_ID, which says nothing useful. Check first.
+	if err := requireInactiveGroup(ctx, adm, groupID); err != nil {
+		return err
+	}
+
 	resp, err := adm.CommitOffsets(ctx, groupID, offsets)
 	if err != nil {
 		return fmt.Errorf("commit offsets: %w", err)
 	}
-	return resp.Error()
+	if err := resp.Error(); err != nil {
+		if errors.Is(err, kerr.UnknownMemberID) || errors.Is(err, kerr.RebalanceInProgress) {
+			return fmt.Errorf("group %q became active (a consumer joined); stop its consumers and retry: %w", groupID, err)
+		}
+		return err
+	}
+	return nil
+}
+
+// requireInactiveGroup returns a clear error if the group has active members.
+func requireInactiveGroup(ctx context.Context, adm *kadm.Client, groupID string) error {
+	described, err := adm.DescribeGroups(ctx, groupID)
+	if err != nil {
+		return fmt.Errorf("describe group: %w", err)
+	}
+	g, ok := described[groupID]
+	if !ok || g.Err != nil {
+		return nil // let the commit report it
+	}
+	if n := len(g.Members); n > 0 {
+		return fmt.Errorf("group %q has %d active member(s) (state %s): stop its consumers before resetting offsets", groupID, n, g.State)
+	}
+	return nil
 }
 
 // BrokerInfo summarises a single Kafka broker node.

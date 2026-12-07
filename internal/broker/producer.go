@@ -2,7 +2,12 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"kafkalet/internal/profile"
@@ -29,7 +34,8 @@ func ProduceMessage(ctx context.Context, b profile.Broker, password string, req 
 	ctx, cancel := context.WithTimeout(ctx, TimeoutProduce)
 	defer cancel()
 
-	var extra []kgo.Opt
+	conn := &lastConnectError{}
+	extra := []kgo.Opt{kgo.WithHooks(conn)}
 	if req.Partition >= 0 {
 		extra = append(extra, kgo.RecordPartitioner(kgo.ManualPartitioner()))
 	}
@@ -61,7 +67,45 @@ func ProduceMessage(ctx context.Context, b profile.Broker, password string, req 
 
 	results := client.ProduceSync(ctx, record)
 	if err := results.FirstErr(); err != nil {
+		// On timeout franz-go only reports "context deadline exceeded";
+		// name the connection failure behind it when there was one.
+		// The dial timeout equals the produce timeout, so a dial still in
+		// flight at the deadline has not reported its error yet: "never
+		// connected" is what marks the broker unreachable.
+		if errors.Is(err, context.DeadlineExceeded) {
+			if connected, cerr := conn.get(); !connected {
+				if cerr == nil {
+					cerr = fmt.Errorf("still connecting to %s: %w", strings.Join(b.Addresses, ", "), err)
+				}
+				return fmt.Errorf("produce: no broker reachable within %s: %w", TimeoutProduce, classifyConnectError(cerr))
+			}
+			return fmt.Errorf("produce: no acknowledgement within %s: %w", TimeoutProduce, err)
+		}
 		return fmt.Errorf("produce: %w", err)
 	}
 	return nil
+}
+
+// lastConnectError is a client hook recording whether any broker connection
+// succeeded and the last one that failed.
+type lastConnectError struct {
+	mu        sync.Mutex
+	connected bool
+	err       error
+}
+
+func (l *lastConnectError) OnBrokerConnect(_ kgo.BrokerMetadata, _ time.Duration, _ net.Conn, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err != nil {
+		l.err = err
+	} else {
+		l.connected = true
+	}
+}
+
+func (l *lastConnectError) get() (connected bool, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.connected, l.err
 }
