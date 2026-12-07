@@ -10,7 +10,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/shared/ui/dropdown-menu'
-import { EventsOn, StopSession, CommitSession, PauseSession, ResumeSession } from '@shared/api'
+import { StopSession, CommitSession, PauseSession, ResumeSession } from '@shared/api'
 import { useSessionStore, MAX_MESSAGES } from '@entities/session'
 import { useSearchStore } from '@entities/search'
 import { SearchResultsPane } from '@features/topic-search'
@@ -46,7 +46,7 @@ export function StreamPane() {
 }
 
 function StreamPaneInner() {
-  const { sessions, activeSessionId, mergeMessages, removeSession, clearMessages, setSessionPaused, setGlobalFilter } =
+  const { sessions, activeSessionId, removeSession, clearMessages, setSessionPaused, setGlobalFilter } =
     useSessionStore()
   const plugins = usePluginStore((s) => s.plugins)
 
@@ -100,40 +100,11 @@ function StreamPaneInner() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allMessages.length, anchorsTail, anchorsHead])
 
-  // RAF-batched merge to keep sort cost amortized under high throughput.
+  // Messages reach the store through useStreamSubscriptions (mounted by
+  // MainPage), for every session, not only the one on screen.
   useEffect(() => {
-    if (!activeSessionId) return
-    const session = sessions[activeSessionId]
-    if (!session || session.paused) return
     setCommitResult(null)
-
-    const pending: KafkaMessage[] = []
-    let rafHandle: number | null = null
-
-    const flush = () => {
-      rafHandle = null
-      if (pending.length === 0) return
-      const batch = pending.splice(0, pending.length)
-      mergeMessages(activeSessionId, batch)
-    }
-
-    const unsubscribe = EventsOn(`stream:${activeSessionId}`, (msg: KafkaMessage) => {
-      // Ignore messages if session is paused
-      const currentSession = sessions[activeSessionId]
-      if (currentSession?.paused) return
-      
-      pending.push(msg)
-      if (rafHandle == null) {
-        rafHandle = requestAnimationFrame(flush)
-      }
-    })
-
-    return () => {
-      unsubscribe()
-      if (rafHandle != null) cancelAnimationFrame(rafHandle)
-      if (pending.length > 0) mergeMessages(activeSessionId, pending)
-    }
-  }, [activeSessionId, mergeMessages, sessions])
+  }, [activeSessionId])
 
   const handleStop = async () => {
     if (!activeSessionId) return

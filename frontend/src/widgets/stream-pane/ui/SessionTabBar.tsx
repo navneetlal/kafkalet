@@ -1,12 +1,9 @@
-import { useEffect } from 'react'
 import { Eye, Users, Search, X } from 'lucide-react'
-import { toast } from 'sonner'
 import { cn } from '@/shared/lib/utils'
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/shared/ui/tooltip'
 import { useSessionStore } from '@entities/session'
-import type { StreamStatus } from '@entities/session'
 import { useSearchStore } from '@entities/search'
-import { EventsOn, StopSession, StopSearch } from '@shared/api'
+import { StopSession, StopSearch } from '@shared/api'
 
 type TabKind = 'stream' | 'search'
 
@@ -19,34 +16,9 @@ interface TabItem {
   error?: string
 }
 
-/**
- * Subscribes to connection-health events for every stream session (not only
- * the active one), so a failing background session is visible on its tab.
- */
-function useStreamStatusEvents(sessionIds: string[]) {
-  const setSessionStatus = useSessionStore((s) => s.setSessionStatus)
-  const key = sessionIds.join(',')
-
-  useEffect(() => {
-    const unsubs = sessionIds.map((id) =>
-      EventsOn(`stream-status:${id}`, (st: StreamStatus) => {
-        const prev = useSessionStore.getState().sessions[id]
-        setSessionStatus(id, st)
-        if (st.state === 'error' && prev?.status?.state !== 'error' && prev) {
-          toast.error(`Stream problem: ${prev.topic}`, {
-            description: `${st.error ?? 'unknown error'} — still retrying`,
-          })
-        }
-      }),
-    )
-    return () => unsubs.forEach((u) => u())
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, setSessionStatus])
-}
-
+// Connection-health events are subscribed by useStreamSubscriptions.
 export function SessionTabBar() {
   const { sessions, activeSessionId, setActiveSessionId, removeSession } = useSessionStore()
-  useStreamStatusEvents(Object.keys(sessions))
   const searchSessions = useSearchStore((s) => s.sessions)
   const activeSearchId = useSearchStore((s) => s.activeSearchId)
   const setActiveSearchId = useSearchStore((s) => s.setActiveSearchId)

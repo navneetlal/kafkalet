@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { ProfileBar } from '@widgets/profile-bar'
 import { Sidebar } from '@widgets/sidebar'
-import { StreamPane, SessionTabBar } from '@widgets/stream-pane'
+import { StreamPane, SessionTabBar, useStreamSubscriptions } from '@widgets/stream-pane'
 import { GroupLagPanel } from '@widgets/group-lag-panel'
 import { BrokerDashboard } from '@widgets/broker-dashboard'
 import { SettingsPage } from '@pages/settings'
@@ -25,6 +25,9 @@ export function MainPage() {
   const [view, setView] = useState<'main' | 'settings'>('main')
   const [activeBroker, setActiveBroker] = useState<ActiveBroker | null>(null)
   const { profiles, isLoading } = useProfileStore()
+
+  // Every stream session receives its events, whatever is on screen (B26).
+  useStreamSubscriptions()
 
   const sessions = useSessionStore((s) => s.sessions)
   const searchSessions = useSearchStore((s) => s.sessions)
