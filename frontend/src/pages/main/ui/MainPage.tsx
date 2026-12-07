@@ -8,6 +8,7 @@ import { SettingsPage } from '@pages/settings'
 import { Button } from '@/shared/ui/button'
 import { useProfileStore } from '@entities/profile'
 import { useSessionStore } from '@entities/session'
+import { useSearchStore } from '@entities/search'
 
 interface ActiveBroker {
   profileId: string
@@ -26,7 +27,9 @@ export function MainPage() {
   const { profiles, isLoading } = useProfileStore()
 
   const sessions = useSessionStore((s) => s.sessions)
-  const hasSessions = Object.keys(sessions).length > 0
+  const searchSessions = useSearchStore((s) => s.sessions)
+  // Search tabs live in the same pane: a search started with no stream open must show too.
+  const hasSessions = Object.keys(sessions).length > 0 || Object.keys(searchSessions).length > 0
 
   // Split layout state
   const containerRef = useRef<HTMLDivElement>(null)

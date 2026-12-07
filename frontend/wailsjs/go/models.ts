@@ -657,6 +657,7 @@ export namespace search {
 	    maxResults: number;
 	    maxScan: number;
 	    useRegex: boolean;
+	    sessionId?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new SearchRequest(source);
@@ -673,6 +674,7 @@ export namespace search {
 	        this.maxResults = source["maxResults"];
 	        this.maxScan = source["maxScan"];
 	        this.useRegex = source["useRegex"];
+	        this.sessionId = source["sessionId"];
 	    }
 	}
 

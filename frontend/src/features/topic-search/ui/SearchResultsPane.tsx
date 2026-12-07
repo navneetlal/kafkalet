@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Square, Download } from 'lucide-react'
 
@@ -10,9 +10,9 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/shared/ui/dropdown-menu'
-import { EventsOn, StopSearch } from '@shared/api'
+import { StopSearch } from '@shared/api'
 import { useSearchStore } from '@entities/search'
-import type { SearchMatch, SearchProgress } from '@entities/search'
+import type { SearchMatch } from '@entities/search'
 import { MessageRow, MessageDetailDialog } from '@entities/message'
 import type { KafkaMessage } from '@entities/message'
 import { exportAsJson, exportAsCsv } from '@shared/lib/exportMessages'
@@ -26,7 +26,10 @@ function matchToMessage(m: SearchMatch): KafkaMessage {
     offset: m.offset,
     key: m.key,
     decodedKey: m.decodedKey,
+    keyEncoding: m.keyEncoding,
     value: m.value,
+    valueEncoding: m.valueEncoding,
+    decodeError: m.decodeError,
     timestamp: m.timestamp,
     headers: m.headers,
   }
@@ -34,8 +37,6 @@ function matchToMessage(m: SearchMatch): KafkaMessage {
 
 export function SearchResultsPane({ sessionId }: { sessionId: string }) {
   const session = useSearchStore((s) => s.sessions[sessionId])
-  const appendMatch = useSearchStore((s) => s.appendMatch)
-  const updateProgress = useSearchStore((s) => s.updateProgress)
   const removeSession = useSearchStore((s) => s.removeSession)
 
   const [selectedMessage, setSelectedMessage] = useState<KafkaMessage | null>(null)
@@ -52,19 +53,8 @@ export function SearchResultsPane({ sessionId }: { sessionId: string }) {
     overscan: 15,
   })
 
-  // Subscribe to search events
-  useEffect(() => {
-    const unsubMatch = EventsOn(`search:match:${sessionId}`, (m: SearchMatch) => {
-      appendMatch(sessionId, m)
-    })
-    const unsubProgress = EventsOn(`search:progress:${sessionId}`, (p: SearchProgress) => {
-      updateProgress(sessionId, p)
-    })
-    return () => {
-      unsubMatch()
-      unsubProgress()
-    }
-  }, [sessionId, appendMatch, updateProgress])
+  // Events are subscribed by SearchDialog before the scan starts (see
+  // lib/searchEvents.ts), so results arrive even while this tab is hidden.
 
   const handleStop = async () => {
     await StopSearch(sessionId)

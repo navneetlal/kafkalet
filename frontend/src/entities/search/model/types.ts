@@ -4,7 +4,10 @@ export interface SearchMatch {
   offset: number
   key: string
   decodedKey: string
+  keyEncoding?: 'null' | 'utf8' | 'base64'
   value: string
+  valueEncoding?: 'null' | 'utf8' | 'base64' | 'avro'
+  decodeError?: string
   timestamp: string
   headers: { key: string; value: string }[]
 }

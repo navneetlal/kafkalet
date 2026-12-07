@@ -1,6 +1,6 @@
 package search
 
-import "time"
+import "kafkalet/internal/stream"
 
 // SearchRequest describes what and how to search in a Kafka topic.
 type SearchRequest struct {
@@ -13,6 +13,10 @@ type SearchRequest struct {
 	MaxResults    int     `json:"maxResults"`     // default 1000
 	MaxScan       int64   `json:"maxScan"`        // default 1_000_000
 	UseRegex      bool    `json:"useRegex"`
+	// SessionID, when set, is used as the session ID instead of a generated
+	// one. It lets the frontend subscribe to the session's events before the
+	// scan starts; a short scan can otherwise finish before it subscribes.
+	SessionID string `json:"sessionId,omitempty"`
 }
 
 // SearchProgress is emitted periodically during a search scan.
@@ -25,19 +29,9 @@ type SearchProgress struct {
 }
 
 // SearchMatch is emitted for each message that matches the search pattern.
-type SearchMatch struct {
-	Topic      string    `json:"topic"`
-	Partition  int32     `json:"partition"`
-	Offset     int64     `json:"offset"`
-	Key        string    `json:"key"`
-	DecodedKey string    `json:"decodedKey"`
-	Value      string    `json:"value"`
-	Timestamp  time.Time `json:"timestamp"`
-	Headers    []Header  `json:"headers"`
-}
+// It is the same payload live streams emit, so keys/values, their encodings
+// and Schema Registry decode errors are reported identically.
+type SearchMatch = stream.KafkaMessage
 
 // Header is a single Kafka record header.
-type Header struct {
-	Key   string `json:"key"`
-	Value string `json:"value"`
-}
+type Header = stream.Header

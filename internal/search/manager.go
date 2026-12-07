@@ -31,7 +31,17 @@ func NewManager(ctx context.Context, emit EmitFunc) *Manager {
 
 // StartSearch starts a new search session and returns the session ID.
 func (m *Manager) StartSearch(b profile.Broker, password string, req SearchRequest, reg *schema.Registry) (string, error) {
-	sessionID := uuid.NewString()
+	sessionID := req.SessionID
+	if sessionID == "" {
+		sessionID = uuid.NewString()
+	} else {
+		m.mu.RLock()
+		_, taken := m.sessions[sessionID]
+		m.mu.RUnlock()
+		if taken {
+			return "", fmt.Errorf("start search: session %q already exists", sessionID)
+		}
+	}
 	s, err := newSearchSession(m.ctx, sessionID, b, password, req, reg, m.emit)
 	if err != nil {
 		return "", fmt.Errorf("start search: %w", err)

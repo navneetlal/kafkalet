@@ -15,6 +15,7 @@ import { Checkbox } from '@/shared/ui/checkbox'
 
 import { StartSearch } from '@shared/api'
 import { useSearchStore } from '@entities/search'
+import { newSessionId, subscribeSearch } from '../lib/searchEvents'
 
 interface Props {
   profileId: string
@@ -44,6 +45,7 @@ export function SearchDialog({
   const [error, setError] = useState<string | null>(null)
 
   const addSession = useSearchStore((s) => s.addSession)
+  const removeSession = useSearchStore((s) => s.removeSession)
 
   const hasPattern = keyPattern.trim() !== '' || valuePattern.trim() !== ''
 
@@ -70,6 +72,7 @@ export function SearchDialog({
 
     setLoading(true)
     setError(null)
+    const sessionId = newSessionId()
     try {
       const req = {
         topic,
@@ -81,9 +84,11 @@ export function SearchDialog({
         maxResults: parseInt(maxResults, 10) || 1000,
         maxScan: parseInt(maxScan, 10) || 1_000_000,
         useRegex,
+        sessionId,
       }
 
-      const sessionId = await StartSearch(profileId, brokerId, req as any)
+      // Register the session and its event subscriptions before the scan
+      // starts: a small topic can be fully scanned before StartSearch returns.
       addSession({
         id: sessionId,
         profileId,
@@ -91,8 +96,11 @@ export function SearchDialog({
         brokerName,
         topic,
       })
+      subscribeSearch(sessionId)
+      await StartSearch(profileId, brokerId, req as any)
       onOpenChange(false)
     } catch (err) {
+      removeSession(sessionId) // also drops the subscriptions
       setError(String(err))
     } finally {
       setLoading(false)

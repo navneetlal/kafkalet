@@ -2,57 +2,25 @@ package search
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
 	"strings"
-	"unicode/utf8"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"kafkalet/internal/broker"
 	"kafkalet/internal/profile"
 	"kafkalet/internal/schema"
+	"kafkalet/internal/stream"
 )
 
 const progressInterval = 1000
 
 // EmitFunc sends an event to the frontend (goroutine-safe).
 type EmitFunc func(eventName string, data any)
-
-// buildKeyDecode returns a key-decode function backed by Schema Registry.
-// Returns (display, decoded) where:
-// - display: What to show in UI (decoded if available, otherwise hex/utf8)
-// - decoded: Decoded Avro JSON, or hex for binary, or empty
-func buildKeyDecode(reg *schema.Registry, topic string) func([]byte) (string, string) {
-	if reg == nil {
-		return func(raw []byte) (string, string) {
-			s := safeString(raw)
-			return s, ""
-		}
-	}
-
-	return func(raw []byte) (string, string) {
-		if len(raw) == 0 {
-			return "", ""
-		}
-
-		decoded, ok, err := schema.TryDecodeAvroKey(reg, topic, raw)
-		if ok && err == nil {
-			return decoded, decoded
-		}
-
-		if !utf8.Valid(raw) {
-			hexStr := toHex(raw)
-			return hexStr, hexStr
-		}
-
-		s := string(raw)
-		return s, ""
-	}
-}
 
 // SearchSession scans a topic for messages matching a pattern.
 type SearchSession struct {
@@ -66,34 +34,6 @@ func (s *SearchSession) Stop()      { s.cancel() }
 
 // matcher checks whether a string matches the search pattern.
 type matcher func(s string) bool
-
-// toHex converts bytes to human-readable hex string.
-func toHex(b []byte) string {
-	if len(b) == 0 {
-		return ""
-	}
-	hexStr := hex.EncodeToString(b)
-	result := make([]byte, 0, len(hexStr)+len(hexStr)/2)
-	for i := 0; i < len(hexStr); i += 2 {
-		if i > 0 {
-			result = append(result, ' ')
-		}
-		result = append(result, hexStr[i], hexStr[i+1])
-	}
-	return string(result)
-}
-
-// safeString converts a byte slice to string. Uses base64 if the bytes
-// are not valid UTF-8 (e.g. binary keys/values).
-func safeString(b []byte) string {
-	if len(b) == 0 {
-		return ""
-	}
-	if utf8.Valid(b) {
-		return string(b)
-	}
-	return base64.StdEncoding.EncodeToString(b)
-}
 
 func buildMatcher(pattern string, useRegex bool) (matcher, error) {
 	if pattern == "" {
@@ -211,56 +151,67 @@ func newSearchSession(
 		}
 	})
 
-	// Build consume partitions for franz-go
+	// Partitions that actually have records in [start, end). Empty ones (and
+	// ones whose start couldn't be resolved) are never consumed: no record
+	// would ever arrive to mark them done.
+	remaining := make(map[int32]int64) // partition -> end offset (exclusive)
 	consumePartitions := map[string]map[int32]kgo.Offset{req.Topic: {}}
 	for _, p := range partitions {
-		start, ok := partitionStarts[p]
-		if !ok {
+		start, okS := partitionStarts[p]
+		end, okE := partitionEnds[p]
+		if !okS || !okE || start < 0 || end <= start {
 			continue
 		}
+		remaining[p] = end
 		consumePartitions[req.Topic][p] = kgo.NewOffset().At(start)
 	}
 
-	if len(consumePartitions[req.Topic]) == 0 {
-		return nil, fmt.Errorf("search %s: no partitions to scan", sessionID)
+	sessCtx, cancel := context.WithCancel(appCtx)
+	s := &SearchSession{id: sessionID, cancel: cancel}
+
+	if len(remaining) == 0 {
+		// Nothing to scan (empty topic or empty time range): finish at once.
+		go func() {
+			defer cancel()
+			emit("search:progress:"+sessionID, SearchProgress{Done: true})
+		}()
+		return s, nil
 	}
 
 	// Create the consumer client
 	client, err := broker.NewClient(b, password, kgo.ConsumePartitions(consumePartitions))
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf("search %s: create client: %w", sessionID, err)
 	}
+	s.client = client
 
-	sessCtx, cancel := context.WithCancel(appCtx)
-	s := &SearchSession{
-		id:     sessionID,
-		client: client,
-		cancel: cancel,
-	}
-
-	decode := buildDecode(reg)
-	decodeKey := buildKeyDecode(reg, req.Topic)
-
-	go s.scanLoop(sessCtx, req, keyMatcher, valueMatcher, decode, decodeKey, partitionEnds, totalEst, emit)
+	go s.scanLoop(sessCtx, req, keyMatcher, valueMatcher, stream.NewRecordDecoder(reg, req.Topic), remaining, totalEst, emit)
 	return s, nil
 }
+
+// idleTimeout ends a scan that stops receiving records before reaching the end
+// offsets (e.g. the last offsets were transaction markers, which are never
+// delivered, or the broker became unreachable) instead of spinning forever.
+const idleTimeout = 10 * time.Second
 
 func (s *SearchSession) scanLoop(
 	ctx context.Context,
 	req SearchRequest,
 	keyMatch, valueMatch matcher,
-	decode func([]byte) string,
-	decodeKey func([]byte) (string, string),
-	partitionEnds map[int32]int64,
+	toMessage func(*kgo.Record) stream.KafkaMessage,
+	remaining map[int32]int64, // partition -> end offset (exclusive); entries are removed when done
 	totalEst int64,
 	emit EmitFunc,
 ) {
+	defer s.cancel()
 	defer s.client.Close()
 
 	var scanned int64
 	var matched int
+	var lastErr string
+	lastRecord := time.Now()
 
-	donePartitions := make(map[int32]bool)
 	matchPrefix := "search:match:" + s.id
 	progressPrefix := "search:progress:" + s.id
 
@@ -274,138 +225,74 @@ func (s *SearchSession) scanLoop(
 		})
 	}
 
-	for {
-		if ctx.Err() != nil {
-			emitProgress(true, "")
-			return
-		}
+	// keyMatches checks the lossless raw key and, when present, its display
+	// form (decoded Avro JSON or hex).
+	keyMatches := func(m *stream.KafkaMessage) bool {
+		return keyMatch == nil || keyMatch(m.Key) || (m.DecodedKey != "" && keyMatch(m.DecodedKey))
+	}
 
-		fetches := s.client.PollFetches(ctx)
-		if ctx.Err() != nil {
+	for {
+		// Poll with a short deadline so a scan that stops receiving records
+		// can be noticed (see idleTimeout).
+		pollCtx, pollCancel := context.WithTimeout(ctx, time.Second)
+		fetches := s.client.PollFetches(pollCtx)
+		pollCancel()
+		if ctx.Err() != nil { // stopped by the user
 			emitProgress(true, "")
 			return
 		}
 
 		fetches.EachError(func(t string, p int32, err error) {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				return
+			}
+			lastErr = err.Error()
 			slog.Warn("search fetch error", "session", s.id, "topic", t, "partition", p, "err", err)
 		})
 
+		stop := false
 		fetches.EachRecord(func(r *kgo.Record) {
-			// Check if this partition is already done
-			if donePartitions[r.Partition] {
+			if stop {
 				return
 			}
-
-			// Check if we've passed the end offset
-			endOff, hasEnd := partitionEnds[r.Partition]
-			if hasEnd && r.Offset >= endOff {
-				donePartitions[r.Partition] = true
-				return
+			end, ok := remaining[r.Partition]
+			if !ok || r.Offset >= end {
+				return // partition finished, or record beyond the search range
 			}
-
+			if r.Offset+1 >= end {
+				delete(remaining, r.Partition) // last offset of the range
+			}
 			scanned++
+			lastRecord = time.Now()
 
-			// Check scan limit
-			if req.MaxScan > 0 && scanned > req.MaxScan {
-				return
+			// Match on the decoded payload (Avro via Schema Registry when
+			// configured; otherwise UTF-8 text or base64), not raw bytes.
+			msg := toMessage(r)
+			if keyMatches(&msg) && (valueMatch == nil || valueMatch(msg.Value)) {
+				matched++
+				emit(matchPrefix, msg)
 			}
 
-			// Match on raw bytes first (before expensive decode)
-			rawKey := safeString(r.Key)
-			rawValue := safeString(r.Value)
-
-			keyMatched := keyMatch == nil || keyMatch(rawKey)
-			valueMatched := valueMatch == nil || valueMatch(rawValue)
-
-			if keyMatched && valueMatched {
-				// Decode value for the match result
-				displayValue := decode(r.Value)
-
-				// If we decoded and have a value matcher, re-check against decoded value
-				if valueMatch != nil && displayValue != rawValue {
-					valueMatched = valueMatch(displayValue)
-				}
-
-				if keyMatched && valueMatched {
-					matched++
-					keyDisplay, keyDecoded := decodeKey(r.Key)
-					emit(matchPrefix, SearchMatch{
-						Topic:      r.Topic,
-						Partition:  r.Partition,
-						Offset:     r.Offset,
-						Key:        keyDisplay,
-						DecodedKey: keyDecoded,
-						Value:      displayValue,
-						Timestamp:  r.Timestamp,
-						Headers:    convertHeaders(r.Headers),
-					})
-				}
-			}
-
-			// Emit progress periodically
 			if scanned%progressInterval == 0 {
 				emitProgress(false, "")
 			}
+			// Limits are enforced per record: the rest of the fetch batch is skipped.
+			if (req.MaxResults > 0 && matched >= req.MaxResults) || (req.MaxScan > 0 && scanned >= req.MaxScan) {
+				stop = true
+			}
 		})
 
-		// Check completion conditions
-		if req.MaxResults > 0 && matched >= req.MaxResults {
+		if stop || len(remaining) == 0 {
 			emitProgress(true, "")
 			return
 		}
-		if req.MaxScan > 0 && scanned >= req.MaxScan {
-			emitProgress(true, "")
-			return
-		}
-
-		// Check if all partitions are done
-		allDone := true
-		for _, p := range partitionEndsKeys(partitionEnds) {
-			if !donePartitions[p] {
-				allDone = false
-				break
+		if time.Since(lastRecord) >= idleTimeout {
+			msg := fmt.Sprintf("stopped: no records for %s before reaching the end of %d partition(s)", idleTimeout, len(remaining))
+			if lastErr != "" {
+				msg += ": " + lastErr
 			}
-		}
-		if allDone {
-			emitProgress(true, "")
+			emitProgress(true, msg)
 			return
 		}
-	}
-}
-
-func partitionEndsKeys(m map[int32]int64) []int32 {
-	keys := make([]int32, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	return keys
-}
-
-// convertHeaders converts franz-go record headers to our Header type.
-func convertHeaders(headers []kgo.RecordHeader) []Header {
-	result := make([]Header, 0, len(headers))
-	for _, h := range headers {
-		result = append(result, Header{
-			Key:   h.Key,
-			Value: safeString(h.Value),
-		})
-	}
-	return result
-}
-
-// buildDecode returns a value-decode function backed by Schema Registry (if reg != nil).
-func buildDecode(reg *schema.Registry) func([]byte) string {
-	if reg == nil {
-		return safeString
-	}
-	return func(raw []byte) string {
-		decoded, ok, err := schema.TryDecodeAvro(reg, raw)
-		if ok {
-			if err != nil {
-				return fmt.Sprintf("[avro decode error: %v]", err)
-			}
-			return decoded
-		}
-		return safeString(raw)
 	}
 }
