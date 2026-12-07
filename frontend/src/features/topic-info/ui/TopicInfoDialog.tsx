@@ -22,6 +22,14 @@ interface Props {
   onOpenChange: (open: boolean) => void
 }
 
+/** Where a config value comes from (TopicConfigEntry.source). "default" is not labelled. */
+const SOURCE_TITLES: Record<string, string> = {
+  topic: 'Set on this topic',
+  broker: 'Inherited from a per-broker dynamic config',
+  cluster: 'Inherited from the cluster-wide broker default',
+  'static-broker': 'Inherited from the broker’s server.properties',
+}
+
 export function TopicInfoDialog({ profileId, brokerId, topic, open, onOpenChange }: Props) {
   const [meta, setMeta] = useState<broker.TopicMetadata | null>(null)
   const [groups, setGroups] = useState<broker.GroupLag[]>([])
@@ -94,7 +102,7 @@ export function TopicInfoDialog({ profileId, brokerId, topic, open, onOpenChange
     try {
       await AlterTopicConfig(profileId, brokerId, topic, key, editingValue)
       setConfigs((prev) =>
-        prev.map((c) => (c.name === key ? { ...c, value: editingValue, isDefault: false } : c))
+        prev.map((c) => (c.name === key ? { ...c, value: editingValue, isDefault: false, source: 'topic' } : c))
       )
       setEditingKey(null)
     } catch (err) {
@@ -261,8 +269,24 @@ export function TopicInfoDialog({ profileId, brokerId, topic, open, onOpenChange
                 </thead>
                 <tbody>
                   {configs.map((cfg) => (
-                    <tr key={cfg.name} className="border-b border-border/40">
-                      <td className="py-1 font-mono text-muted-foreground">{cfg.name}</td>
+                    <tr key={cfg.name} className="group border-b border-border/40">
+                      <td className="py-1 font-mono text-muted-foreground">
+                        {cfg.name}
+                        {cfg.source && cfg.source !== 'default' && (
+                          <span
+                            className={
+                              'ml-1.5 rounded px-1 text-[10px] ' +
+                              (cfg.source === 'topic' ? 'bg-primary/15 text-primary' : 'bg-muted text-muted-foreground')
+                            }
+                            title={SOURCE_TITLES[cfg.source] ?? cfg.source}
+                          >
+                            {cfg.source === 'topic' ? 'override' : cfg.source}
+                          </span>
+                        )}
+                        {cfg.readOnly && (
+                          <span className="ml-1 rounded bg-muted px-1 text-[10px] text-muted-foreground">read-only</span>
+                        )}
+                      </td>
                       <td className="py-1">
                         {editingKey === cfg.name ? (
                           <Input
@@ -277,7 +301,7 @@ export function TopicInfoDialog({ profileId, brokerId, topic, open, onOpenChange
                           />
                         ) : (
                           <span className={cfg.isDefault ? 'text-muted-foreground/60' : ''}>
-                            {cfg.value}
+                            {cfg.sensitive ? <span className="italic">(sensitive)</span> : cfg.value}
                           </span>
                         )}
                       </td>
@@ -314,7 +338,7 @@ export function TopicInfoDialog({ profileId, brokerId, topic, open, onOpenChange
                               <TooltipContent>Cancel</TooltipContent>
                             </Tooltip>
                           </div>
-                        ) : (
+                        ) : cfg.readOnly || cfg.sensitive ? null : (
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <button

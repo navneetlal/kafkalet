@@ -708,36 +708,74 @@ func WaitForTopicListed(ctx context.Context, client *kgo.Client, name string, pr
 
 // TopicConfigEntry represents a single topic configuration entry.
 type TopicConfigEntry struct {
-	Name      string `json:"name"`
-	Value     string `json:"value"`
-	IsDefault bool   `json:"isDefault"`
-	ReadOnly  bool   `json:"readOnly"`
+	Name  string `json:"name"`
+	Value string `json:"value"`
+	// IsDefault: not set on the topic itself (inherited from the broker or
+	// Kafka's default). Only "topic" entries are overrides.
+	IsDefault bool `json:"isDefault"`
+	// ReadOnly as reported by the broker.
+	ReadOnly bool `json:"readOnly"`
+	// Sensitive values are never returned by the broker (Value is empty).
+	Sensitive bool `json:"sensitive"`
+	// Source: "topic" (override on this topic), "broker" (dynamic per-broker
+	// config), "cluster" (dynamic cluster-wide broker default),
+	// "static-broker" (server.properties), "default" (Kafka's built-in
+	// default) or "unknown".
+	Source string `json:"source"`
 }
 
-// GetTopicConfig returns the configuration entries for a topic.
+// configSourceName maps the wire ConfigSource to TopicConfigEntry.Source.
+func configSourceName(s kmsg.ConfigSource) string {
+	switch s {
+	case kmsg.ConfigSourceDynamicTopicConfig:
+		return "topic"
+	case kmsg.ConfigSourceDynamicBrokerConfig:
+		return "broker"
+	case kmsg.ConfigSourceDynamicDefaultBrokerConfig:
+		return "cluster"
+	case kmsg.ConfigSourceStaticBrokerConfig:
+		return "static-broker"
+	case kmsg.ConfigSourceDefaultConfig:
+		return "default"
+	default:
+		return "unknown"
+	}
+}
+
+// GetTopicConfig returns the configuration entries for a topic. It sends a
+// raw DescribeConfigs request because kadm drops the ReadOnly flag.
 func GetTopicConfig(ctx context.Context, client *kgo.Client, topic string) ([]TopicConfigEntry, error) {
-	adm := kadm.NewClient(client)
-	resp, err := adm.DescribeTopicConfigs(ctx, topic)
+	req := kmsg.NewPtrDescribeConfigsRequest()
+	res := kmsg.NewDescribeConfigsRequestResource()
+	res.ResourceType = kmsg.ConfigResourceTypeTopic
+	res.ResourceName = topic
+	req.Resources = append(req.Resources, res)
+
+	resp, err := req.RequestWith(ctx, client)
 	if err != nil {
 		return nil, fmt.Errorf("describe topic configs: %w", err)
 	}
 
 	var entries []TopicConfigEntry
-	for _, rc := range resp {
-		if rc.Err != nil {
-			return nil, fmt.Errorf("topic %q config: %w", topic, rc.Err)
+	for _, rc := range resp.Resources {
+		if err := kerr.ErrorForCode(rc.ErrorCode); err != nil {
+			if rc.ErrorMessage != nil && *rc.ErrorMessage != "" {
+				return nil, fmt.Errorf("topic %q config: %w: %s", topic, err, *rc.ErrorMessage)
+			}
+			return nil, fmt.Errorf("topic %q config: %w", topic, err)
 		}
 		for _, cfg := range rc.Configs {
 			val := ""
 			if cfg.Value != nil {
 				val = *cfg.Value
 			}
-			isDefault := cfg.Source == kmsg.ConfigSourceDefaultConfig
 			entries = append(entries, TopicConfigEntry{
-				Name:      cfg.Key,
+				Name:      cfg.Name,
 				Value:     val,
-				IsDefault: isDefault,
-				ReadOnly:  false, // kadm.Config does not expose ReadOnly; treat all as editable
+				IsDefault: cfg.Source != kmsg.ConfigSourceDynamicTopicConfig,
+				ReadOnly:  cfg.ReadOnly,
+				Sensitive: cfg.IsSensitive,
+				Source:    configSourceName(cfg.Source),
 			})
 		}
 	}

@@ -319,6 +319,8 @@ export namespace broker {
 	    value: string;
 	    isDefault: boolean;
 	    readOnly: boolean;
+	    sensitive: boolean;
+	    source: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new TopicConfigEntry(source);
@@ -330,6 +332,8 @@ export namespace broker {
 	        this.value = source["value"];
 	        this.isDefault = source["isDefault"];
 	        this.readOnly = source["readOnly"];
+	        this.sensitive = source["sensitive"];
+	        this.source = source["source"];
 	    }
 	}
 	export class TopicMessageCount {
