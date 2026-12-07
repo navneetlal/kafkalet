@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -589,6 +591,32 @@ func DeleteTopic(ctx context.Context, client *kgo.Client, name string) error {
 		return fmt.Errorf("delete topic: %w", err)
 	}
 	return resp.Error()
+}
+
+// WaitForTopicListed polls ListTopics until the topic is listed (present=true)
+// or gone (present=false), and returns that list. Under KRaft, brokers apply
+// create/delete asynchronously, so a listing fetched straight after the admin
+// call can still show the old state. Gives up after timeout and returns the
+// last listing together with an error.
+func WaitForTopicListed(ctx context.Context, client *kgo.Client, name string, present bool, timeout time.Duration) ([]Topic, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var last []Topic
+	for {
+		topics, err := ListTopics(ctx, client)
+		if err == nil {
+			last = topics
+			listed := slices.ContainsFunc(topics, func(t Topic) bool { return t.Name == name })
+			if listed == present {
+				return topics, nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return last, fmt.Errorf("topic %q not yet visible in metadata: %w", name, ctx.Err())
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 // TopicConfigEntry represents a single topic configuration entry.

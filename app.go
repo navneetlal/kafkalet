@@ -945,8 +945,21 @@ func (a *App) CreateTopic(profileID, brokerID string, req broker.CreateTopicRequ
 	if err := broker.CreateTopic(ctx, client, req); err != nil {
 		return err
 	}
-	a.metaCache.InvalidateTopics(brokerID)
+	a.refreshTopicsAfterChange(brokerID, client, req.Name, true)
 	return nil
+}
+
+// refreshTopicsAfterChange waits (briefly) until the topic list reflects a
+// create/delete and caches that list, so the UI's immediate ListTopics call
+// does not get — and then cache for 30s — a listing from a broker that has
+// not applied the change yet. On timeout the cache is just invalidated.
+func (a *App) refreshTopicsAfterChange(brokerID string, client *kgo.Client, topic string, present bool) {
+	topics, err := broker.WaitForTopicListed(a.ctx, client, topic, present, 5*time.Second)
+	if err != nil {
+		a.metaCache.InvalidateTopics(brokerID)
+		return
+	}
+	a.metaCache.SetTopics(brokerID, topics)
 }
 
 // DeleteTopic deletes a topic from the given broker.
@@ -959,7 +972,7 @@ func (a *App) DeleteTopic(profileID, brokerID, topicName string) error {
 	if err := broker.DeleteTopic(ctx, client, topicName); err != nil {
 		return err
 	}
-	a.metaCache.InvalidateTopics(brokerID)
+	a.refreshTopicsAfterChange(brokerID, client, topicName, false)
 	return nil
 }
 
