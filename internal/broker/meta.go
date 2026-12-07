@@ -417,9 +417,14 @@ func GetClusterInfo(ctx context.Context, client *kgo.Client) (ClusterInfo, error
 		return ClusterInfo{}, fmt.Errorf("broker metadata: %w", err)
 	}
 
+	controller := meta.Controller
+	if leader, ok := kraftQuorumLeader(ctx, client); ok {
+		controller = leader
+	}
+
 	info := ClusterInfo{
 		ClusterID:    meta.Cluster,
-		ControllerID: meta.Controller,
+		ControllerID: controller,
 		Brokers:      make([]BrokerInfo, 0, len(meta.Brokers)),
 	}
 	for _, br := range meta.Brokers {
@@ -427,13 +432,42 @@ func GetClusterInfo(ctx context.Context, client *kgo.Client) (ClusterInfo, error
 			NodeID:       br.NodeID,
 			Host:         br.Host,
 			Port:         br.Port,
-			IsController: br.NodeID == meta.Controller,
+			IsController: br.NodeID == controller,
 		})
 	}
 	sort.Slice(info.Brokers, func(i, j int) bool {
 		return info.Brokers[i].NodeID < info.Brokers[j].NodeID
 	})
 	return info, nil
+}
+
+// kraftQuorumLeader returns the active KRaft controller: the leader of the
+// __cluster_metadata partition, from DescribeQuorum. Under KRaft the
+// "controller" in a Metadata response is just some live broker, so it can't be
+// used. ok is false on ZooKeeper clusters, old brokers or any error; the
+// caller then falls back to the Metadata answer. With dedicated controller
+// nodes the leader is not one of the brokers listed.
+func kraftQuorumLeader(ctx context.Context, client *kgo.Client) (int32, bool) {
+	req := kmsg.NewPtrDescribeQuorumRequest()
+	topic := kmsg.NewDescribeQuorumRequestTopic()
+	topic.Topic = "__cluster_metadata"
+	part := kmsg.NewDescribeQuorumRequestTopicPartition()
+	part.Partition = 0
+	topic.Partitions = append(topic.Partitions, part)
+	req.Topics = append(req.Topics, topic)
+
+	resp, err := req.RequestWith(ctx, client)
+	if err != nil || resp.ErrorCode != 0 {
+		return 0, false
+	}
+	for _, t := range resp.Topics {
+		for _, p := range t.Partitions {
+			if p.ErrorCode == 0 && p.LeaderID >= 0 {
+				return p.LeaderID, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // ClusterStats holds aggregate health metrics for a Kafka cluster.
