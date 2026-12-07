@@ -40,14 +40,21 @@ broker:
 9. **Topic list after create/delete** is up to date without a refresh (B14).
 10. **10,000-message view cap** is shown: "showing latest 10,000 of N received" (B15).
 11. **Deleting a profile or broker** removes all its keychain secrets (B7).
+12. **Background stream tabs** keep receiving, also while Settings is open (B26).
+13. **Error messages** lead with the cause: `authentication failed`, `TLS problem`,
+    `broker unreachable`; a produce that reached no broker says so; resetting an active group
+    says to stop its consumers (B20).
+14. **Truststores** load without temp files and without the password on a command line (B23).
+15. **Cluster info** names the active KRaft controller (B19); **topic configs** show where each
+    value comes from (B21); the **topic list** is virtualized (B22).
 
 **Still open; don't rely on these yet:**
 
 - **Keychain-less fallback.** `secrets.enc` can be decrypted with world-readable machine data
   (B6).
-- **Background stream tabs.** Only the active tab receives messages; others drop them while
-  hidden (B26). Consumer-mode Commit can then commit more than the UI showed.
 - **CSV export.** No formula escaping, decoded key missing (B16, B17).
+- **Consumer-mode Commit** commits everything the backend fetched, which can be more than the
+  10,000 messages the UI keeps (see Backend review).
 
 ## How the app is structured
 
@@ -66,7 +73,8 @@ broker:
 - `internal/schema`: Confluent SR client with an LRU cache and goavro decoding.
 - `internal/tlsutil`: converts JKS/PKCS12 to PEM via `keytool`/`openssl`.
 - Frontend: React + zustand, feature-sliced. The message list is virtualized with a
-  10,000-message buffer and RAF batching; it subscribes only to the active session. CSV/JSON
+  10,000-message buffer and RAF batching. It subscribed only to the active session (B26;
+  every session now). CSV/JSON
   export is done in TypeScript and saved through a native dialog (`SaveTextFile`).
 
 ## Reproduce
@@ -90,7 +98,7 @@ go run ./e2e/perf/manytopics -delete; e2e/scripts/ui-cleanup.sh; e2e/scripts/dow
 | `certs/gen-certs.sh` | CA, rogue CA, broker/client/rogue-client certs, PKCS12 + JKS truststores (`certs/out/`, git-ignored) |
 | `fixtures/`, `seed/` | Deterministic topics/messages (JSON, string, binary/non-UTF-8, Avro + bad schema id, 60k load, compacted, sparse, hourly timestamps), group `e2e.lagging` with lag 100, SCRAM ACLs |
 | `backend/*_test.go` | Integration tests, build tag `e2e`, overlaid into package `main` with `go test -overlay`. They call the real bound `App` methods; ground truth comes from `kafka-*.sh` in the containers and an independent franz-go reader. |
-| `ui/` | Playwright 1.48.2 against the `wails dev` URL (`app.spec.ts`, `perf.spec.ts`); export check (`export-check.mjs` runs the app's own `exportMessages.ts`, verified with Python's `csv`) |
+| `ui/` | Playwright 1.48.2 against the `wails dev` URL (`app.spec.ts`, `perf.spec.ts`, `helpers.ts`); export check (`export-check.mjs` runs the app's own `exportMessages.ts`, verified with Python's `csv`) |
 | `perf/` | Cold start/idle memory of the built `.app` (`coldstart.py`, `winprobe.swift`), `manytopics` |
 | `results/` | All logs and JSON results. `screenshots/`: UI screenshots |
 
@@ -108,11 +116,18 @@ Totals (counts include subtests):
   flags, a single non-flapping error status, all four secret kinds on DeleteBroker); new:
   `Topics_ListFreshAfterCreateDelete`, search on an empty time range and with a caller-chosen
   session ID.
-- **Export:** pass (re-run with the new message fields).
+- **Backend, after the third batch (B19–B23, B26):** 83 pass, 0 fail, 3 skipped
+  (`results/backend-tests-after-batch3.log`). Tightened: each connect failure must name its
+  category, produce to a dead broker must say no broker was reachable, the active-group reset
+  must say to stop its consumers, topic config sources are asserted. New:
+  `TLS_TruststoreNoLeaks`.
+- **Export:** pass (re-run after the third batch; same two findings, B16/B17).
 - **No-keychain run:** 2 fail, both expected bugs (not re-run).
-- **UI** (after the second batch, incl. new tombstone-display and search checks): 13 pass,
-  1 skipped.
-- **Perf:** UI perf spec 3 pass (incl. the new B11 banner and B15 notice assertions;
+- **UI** (after the third batch, incl. the new background-tab test): 14 pass, 1 skipped
+  (`results/ui-tests.json`). The spec now finds topics through the search box and checks the
+  topic list by scrolling it, since rows outside the viewport are not mounted (B22); it also
+  passes with the 520 perf topics on the cluster.
+- **Perf:** UI perf spec 3 pass (incl. the B11 banner, B15 notice and B22 assertions;
   `results/perf-ui.json`). Backend perf not re-run.
 
 Every failure is an app bug listed below. None is a test flake. Rows marked **FIXED** failed
@@ -131,16 +146,17 @@ in the first run and pass after the fix.
 | **Connect** | | |
 | Plain (3 seeds, single seed) | PASS | |
 | SCRAM-SHA-512 right credentials | PASS | |
-| SCRAM wrong password / unknown user / SCRAM-256 / no auth against SASL port | PASS | Clear errors in about 330 ms. Prefix is misleading (B20) |
+| SCRAM wrong password / unknown user / SCRAM-256 / no auth against SASL port | **FIXED** (B20) | Clear errors in about 330 ms. Was prefixed `broker unreachable:`; now `authentication failed: SASL_AUTHENTICATION_FAILED: …` (asserted per case) |
 | TLS: CA file, PKCS12 truststore, JKS truststore, insecure-skip | PASS | |
-| TLS: wrong CA, system roots, missing CA file, wrong truststore password, TLS against plaintext port | PASS | Clear errors, bounded time |
+| TLS: wrong CA, system roots, missing CA file, wrong truststore password, TLS against plaintext port | PASS | Clear errors, bounded time. Certificate and handshake failures now start with `TLS problem:` (B20) |
+| Truststore load leaves no temp files, password never on a command line | **FIXED** (B23) | `TLS_TruststoreNoLeaks`: 7 JKS/PKCS12 loads (one with a wrong password), `ps` sampled every 10 ms: 0 temp dirs, password never in any argv |
 | mTLS: ok / no client cert / cert from rogue CA | PASS | |
-| Unreachable: refused / DNS / blackhole | PASS | Blackhole bounded at 10 s; nothing hangs |
-| Unreachable: ListTopics, GetClusterInfo/Stats, ListAllConsumerGroups, Produce | PASS | ≤15 s each |
+| Unreachable: refused / DNS / blackhole | PASS | Blackhole bounded at 10 s; nothing hangs. Prefix `broker unreachable:` |
+| Unreachable: ListTopics, GetClusterInfo/Stats, ListAllConsumerGroups, Produce | PASS | ≤15 s each. Produce now says `no broker reachable within 10s: broker unreachable: still connecting to 10.255.255.1:9092` (was `no acknowledgement … context deadline exceeded`, B20) |
 | Unreachable: StartObserver | **FIXED** (B11) | Was: a session, then silence forever. Now a `stream-status` error after 10 s: `cannot connect to 10.255.255.1:9092: … i/o timeout` |
 | Saved profiles reconnect (fresh App, same config) | PASS | |
 | **Cluster** | | |
-| Cluster info and stats vs CLI | FAIL (minor) | Topics and partitions match. "Controller" is a random broker, not the KRaft quorum leader (B19) |
+| Cluster info and stats vs CLI | **FIXED** (B19) | Topics and partitions match. Was: "Controller" a random broker. Now the KRaft quorum leader (`DescribeQuorum`), = `kafka-metadata-quorum.sh` LeaderId |
 | One broker stopped: stats vs CLI | **FIXED** (B5) | Was: offline 0 vs CLI 2, total 30 vs 32. Now offline 2, URP 26, total 32 (all = CLI). Topic detail shows the offline partitions with leader -1 |
 | One broker stopped: observer on 60k topic | PASS | 60,000/60,000 unique, 0 duplicates |
 | Broker SIGKILLed mid-stream (backend) | PASS | 9,138/9,138 acked messages observed; longest stall 7.4 s. After the B11 fix: exactly one error status naming `localhost:19093`, no flapping |
@@ -155,7 +171,7 @@ in the first run and pass after the fix.
 | `ListTopics` right after create/delete, 5 rounds | **FIXED** (B14) | 0 stale listings. Create/Delete now wait (≤5 s) until the listing reflects the change and cache that listing |
 | Topic created outside the app shows after refresh | PASS | Within the KRaft propagation delay |
 | Edit broker address → subsequent calls | **FIXED** (B3) | Was: still talked to the old cluster. Now the new one |
-| Topic config `ReadOnly`/`IsDefault` | NOTE | B21 |
+| Topic config `ReadOnly`/`IsDefault`/source | **FIXED** (B21) | The 4 altered keys are non-default with source `topic`; inherited `segment.bytes` is default. 36 entries: 32 `default`, 4 `topic`; Kafka reports none read-only or sensitive for topics. The dialog badges overrides and read-only keys and masks sensitive ones |
 | **Produce** | | |
 | Exact key/value/headers/partition bytes (UTF-8, emoji, JSON) | PASS | Verified with an independent reader |
 | Empty key → null key | **FIXED** (B12) | Was: zero-length key, 24/24 in partition 3. Now null; spread over all 6 partitions |
@@ -191,7 +207,7 @@ in the first run and pass after the fix.
 | Lag vs `kafka-consumer-groups.sh` (total 100, per partition), state | PASS | Backend + UI |
 | Members (clientId, host, topics) | PASS | |
 | Reset inactive group: earliest / latest / timestamp / after-last | PASS | Other topics untouched; invalid value gives a clear error |
-| Reset active group | PASS (rejected) | The broker refuses, but the message is `UNKNOWN_MEMBER_ID…` (B20) |
+| Reset active group | **FIXED** (B20) | Refused before any commit: `group "…" has 1 active member(s) (state Stable): stop its consumers before resetting offsets`. Was: the broker's `UNKNOWN_MEMBER_ID…` |
 | Delete inactive / active group | PASS | Active gives `NON_EMPTY_GROUP` |
 | Non-existent group detail | NOTE | Returns `State: Dead`, no error |
 | **Credentials** | | |
@@ -208,13 +224,14 @@ in the first run and pass after the fix.
 | Add profile + plain broker, Test Connection | PASS | 01–02 |
 | Unreachable broker shows an error | PASS | 03, `broker unreachable: … connection refused` |
 | Second profile with a SCRAM broker; switch profiles (popover + ⌘K) | PASS | 04–05. Brokers scoped per profile |
-| Browse topics = CLI list; filter | PASS | 06–07 |
+| Browse topics = CLI list; filter | PASS | 06–07. The whole (scrolled) list must equal `kafka-topics.sh --list` |
 | Create topic (4p/RF2 → CLI) | **FIXED** (B14) | 08. Was: missing from the list until a manual refresh. Now listed at once (asserted) |
 | Produce key/value/header/unicode → console consumer | PASS | 09 |
 | Produce tombstone from the dialog → console consumer shows null | PASS | 09b (after the B12 fix) |
 | Stream shows the tombstone as "null (tombstone)" (row + detail) | PASS (new) | 09c (B18) |
 | Search from the topic menu: Done, exact count (3) | **FIXED** (B8, B25) | 11c. Was: results pane never appeared without an open stream tab (B25) |
 | Observe from beginning (200), filter (67/200), no group / no commits | PASS | 10–11 |
+| Background tab and Settings view keep receiving | **FIXED** (B26, new test) | 11d. Two sessions; 3 records produced (CLI) while the first tab is in the background, 2 more while Settings is open. Back on the first tab: (7), last record shown |
 | Export | SKIPPED | Native macOS save sheet can't be driven from the browser. Menu verified (11b); content verified by `export-check.mjs` |
 | Consumer-group lag (100, per partition = CLI), members | PASS | 12 |
 | Delete topic → CLI | **FIXED** (B14) | 13. Gone from the list at once (asserted) |
@@ -247,14 +264,14 @@ Repro tests are in `e2e/backend/` (prefix `TestE2E_`).
 | B16 | Low | CSV formula injection | `verify-export.py` | Cells starting with `= + - @` escaped | Written verbatim (`=HYPERLINK(…)` executes in Excel/Sheets) | `frontend/src/shared/lib/exportMessages.ts` |
 | B17 | Low | Decoded key not exported to CSV | `verify-export.py` | | Only the raw key | `exportMessages.ts` |
 | B18 | Low — **fixed `20355e8`** | Null vs empty indistinguishable | `Decode_TombstoneVsEmpty` | Flag | `""` for both key and value | `internal/stream` `KafkaMessage` |
-| B19 | Low | "Controller" wrong under KRaft | `Cluster_InfoMatchesBroker` | Quorum leader | Whatever broker answered metadata | `internal/broker/meta.go` cluster info (use `DescribeQuorum`) |
-| B20 | Low | Misleading error text | Connect / Groups tests (`ERRMSG[…]` lines) | | Auth failures prefixed `broker unreachable:`. Produce to a dead broker: `context deadline exceeded`. Reset on an active group: `UNKNOWN_MEMBER_ID` (should say "group has active members") | `app.go` error wrapping; `ResetConsumerGroup` |
-| B21 | Low | Topic config flags | `Topics_CreateAlterDelete` | | `ReadOnly` hard-coded false; `IsDefault` only for `DEFAULT_CONFIG` source | `internal/broker/meta.go` `GetTopicConfig` |
-| B22 | Low | Topic list not virtualized | UI perf, 529 topics | | 69.5k DOM nodes, +70 MB JS heap; fine at 500, will degrade at thousands | `widgets/broker-dashboard/ui/TopicsTab.tsx` |
-| B23 | Low | Truststore handling leaks | Code + `$TMPDIR` | | A temp PEM dir is created on every TLS client build and never removed (6 left after the suite). The truststore password is on the `keytool`/`openssl` argv, visible in `ps` | `internal/tlsutil/tls_jks.go`, `internal/broker/factory.go` `buildTLS` |
+| B19 | Low — **fixed `4d8b6cc`** | "Controller" wrong under KRaft | `Cluster_InfoMatchesBroker` | Quorum leader | Whatever broker answered metadata | `internal/broker/meta.go` cluster info (use `DescribeQuorum`) |
+| B20 | Low — **fixed `33cc4fe`** | Misleading error text | Connect / Groups tests (`ERRMSG[…]` lines) | | Auth failures prefixed `broker unreachable:`. Produce to a dead broker: `context deadline exceeded`. Reset on an active group: `UNKNOWN_MEMBER_ID` (should say "group has active members") | `app.go` error wrapping; `ResetConsumerGroup` |
+| B21 | Low — **fixed `d4de5d3`** | Topic config flags | `Topics_CreateAlterDelete` | | `ReadOnly` hard-coded false; `IsDefault` only for `DEFAULT_CONFIG` source, so broker-level values showed as topic overrides | `internal/broker/meta.go` `GetTopicConfig` |
+| B22 | Low — **fixed `b1803cf`** | Topic list not virtualized | UI perf, 529 topics | | 69.5k DOM nodes, +70 MB JS heap; fine at 500, will degrade at thousands | `widgets/broker-dashboard/ui/TopicsTab.tsx` |
+| B23 | Low — **fixed `96e9fac`** | Truststore handling leaks | Code + `$TMPDIR`; `TLS_TruststoreNoLeaks` | | A temp PEM dir is created on every TLS client build and never removed (6 left after the suite). The truststore password is on the `keytool`/`openssl` argv, visible in `ps` | `internal/tlsutil/tls_jks.go`, `internal/broker/factory.go` `buildTLS` |
 | B24 | Low | Repo hygiene | Phase 1 | | 0 tests, broken lint script, 11 un-gofmt'd files, no CI build on macOS/Linux (which is how B1 shipped) | — |
 | B25 | Medium — **fixed `33acee4`** | Search results invisible when no stream tab is open | UI `search finishes (Done)…` (found when B8 was fixed) | Results pane opens | Nothing appears; the search runs unseen. A fast search also finished before the pane subscribed, so its matches and Done were lost | `pages/main/ui/MainPage.tsx` shows the session area only for stream sessions; `SearchResultsPane` subscribed after `StartSearch` returned and only while its tab was active |
-| B26 | Medium (open) | Background stream tabs drop messages | Code review (Phase 6) | All sessions keep receiving | `StreamPane` subscribes to `stream:<id>` only for the active session; messages for other tabs are emitted and lost. Consumer-mode Commit still commits what the backend fetched | `widgets/stream-pane/ui/StreamPane.tsx`. Subscribe per session (as `SessionTabBar` now does for status) |
+| B26 | Medium — **fixed `7bee008`** | Background stream tabs drop messages | Code review (Phase 6); UI `background stream tab and settings view keep receiving` | All sessions keep receiving | `StreamPane` subscribes to `stream:<id>` only for the active session; messages for other tabs, or for every tab while Settings is open, are emitted and lost. Consumer-mode Commit still commits what the backend fetched | `widgets/stream-pane/ui/StreamPane.tsx`. Subscribe per session (as `SessionTabBar` now does for status) |
 
 ## Performance
 
@@ -267,12 +284,12 @@ so UI numbers are indicative.
 | Cold start → first window (built app, 5 runs × 2 scenarios) | Median **0.35–0.44 s** (range 0.29–2.3 s; 1 of 10 runs had no window detected within 30 s) |
 | Idle memory after 15 s (built app) | Go process **31 MB** footprint / 82 MB RSS, plus WebKit processes **~77 MB** footprint → **~110 MB total** |
 | List 529 topics (backend) | Uncached **16 ms** median (10–25 ms), cached < 1 µs; cluster stats 9 ms |
-| List 529 topics (UI) | Click broker → all rows rendered **0.41 s**; filter keystroke → result **40 ms**; refresh **0.2 s** |
+| List 529 topics (UI) | Before B22: click broker → all 520 rows rendered **0.41 s**, 69.5k DOM nodes; filter keystroke **40 ms**; refresh **0.2 s**. After B22 (virtualized): list shown **0.15 s**, **36** rows mounted, all 520 reachable by scrolling; 12.9k DOM nodes; filter **16 ms**; refresh **53 ms** |
 | Stream 60k (backend, incl. JSON encoding per event) | All 60,000 in **118 ms** (~510k msg/s, 20 MB JSON); RSS 21 → 63 MB peak |
-| Stream 60k (UI) | First row **3.1 s** after Start (event flood over IPC); count settles at the 10,000 cap after **3.7 s**. Go RSS 64 → 125 MB peak → 111 MB. JS heap 64 MB after |
-| UI responsiveness while ingesting 60k | Click → popover open **0.6 s**. Max frame gap 33 ms, 0 long tasks. Scrolling the 10k list: max frame gap 17 ms |
+| Stream 60k (UI) | First run: first row **3.1 s** after Start (event flood over IPC); count settles at the 10,000 cap after **3.7 s**. Go RSS 64 → 125 MB peak → 111 MB. JS heap 64 MB after. Final run (after batch 3): first row 0.08 s, settled 1.25 s. **This number is dominated by IPC and machine load**: an interleaved A/B, 3 runs each on a busy machine (load average 10–29), gave batch 2 2.1–7.4 s (mean 4.4) and batch 3 3.5–5.0 s (mean 4.2). No regression from B26 |
+| UI responsiveness while ingesting 60k | Click → popover open **0.3–0.6 s** in quiet runs; up to 7 s in the loaded A/B runs, for both versions alike. Max frame gap 33 ms and 0 long tasks in every run, so the renderer is not blocked; the wait is the event flood. Scrolling the 10k list: max frame gap 33 ms |
 | Broker SIGKILL mid-stream, backend (producer at full speed) | No loss (9,138/9,138), max stall **7.4 s** |
-| Broker SIGKILL mid-stream, UI (200 msg/s, acks=all; killed at 10 s, restarted at 30 s) | No loss (8,000 = log end), max UI stall **8.3 s**. Before the B11 fix no indicator was shown; now the banner appears **0.5 s** after the kill |
+| Broker SIGKILL mid-stream, UI (200 msg/s, acks=all; killed at 10 s, restarted at 30 s) | No loss (8,000 = log end), max UI stall **8.3 s** (9.2 s in the final run). Before the B11 fix no indicator was shown; now the banner appears **0.5 s** after the kill |
 | Goroutines across 16 sessions × 3 rounds | 6 → 188 → 6, no leak |
 
 Not measured on the built binary: memory while streaming 60k inside the native WKWebView
@@ -306,9 +323,9 @@ From reading the code (not all exercised):
   - Per-resource errors from kadm responses are ignored in `AlterTopicConfig` (B2) and
     partition errors in stats (B5). Other admin calls check them.
 - **Consumer commit semantics.** `Commit` commits everything fetched and marked by the
-  backend, not what the UI shows. The UI caps at 10k, and background tabs don't subscribe,
-  so "Committed (N msgs)" can commit far more than N and more than the user saw. This is a
-  footgun on production groups.
+  backend, not what the UI shows. The UI caps at 10k (and background tabs didn't subscribe
+  before the B26 fix), so "Committed (N msgs)" can commit far more than N and more than the
+  user saw. This is a footgun on production groups.
 - **Throughput design**
   - One Wails event per message with no batching. The backend is fast (510k msg/s); the cost
     lands on IPC and the renderer (3 s to first row for 60k).
@@ -429,6 +446,46 @@ Second batch (branch `fixes-batch-2`):
 - **`e90f942` fix(app): delete every keychain secret of a deleted broker or profile
   (B7).** New `deleteBrokerSecrets` (SASL, each named credential, truststore, SR, SR
   truststore) used by `DeleteBroker` and `DeleteProfile`.
+
+Third batch (branch `fixes-batch-3`):
+
+- **`96e9fac` fix(tls): load truststores without temp files or passwords on the command line
+  (B23).** `internal/tlsutil/tls_jks.go`: `LoadTruststore` returns an `x509.CertPool`.
+  `keytool -storepass:env` / `openssl pkcs12 -passin env:` read the password from
+  `KAFKALET_TRUSTSTORE_PASSWORD`, set only in the child's environment; certificates are read
+  from stdout. `broker/factory.go` and `schema/registry.go` use it.
+- **`33cc4fe` fix(broker): say why a connection, produce or offset reset failed (B20).**
+  - `meta.go` `classifyConnectError`: `authentication failed:` (SASL error codes, "is SASL
+    missing"), `TLS problem:` (x509/TLS errors, franz-go's TLS hints) or `broker
+    unreachable:`. The original error follows.
+  - `ResetConsumerGroup` checks for members first (`DescribeGroups`) and refuses with "stop its
+    consumers"; a member joining between check and commit gets the same advice.
+  - `producer.go`: an `OnBrokerConnect` hook; a timeout with no successful connection is
+    "no broker reachable within 10s" plus the dial error (or "still connecting to …", since
+    the dial timeout equals the produce timeout).
+- **`4d8b6cc` fix(cluster): report the active KRaft controller (B19).** `GetClusterInfo`
+  sends `DescribeQuorum` for `__cluster_metadata` and uses its leader; falls back to the
+  Metadata controller when the request fails.
+- **`d4de5d3` fix(topics): show where each topic config value comes from (B21).**
+  - `GetTopicConfig` sends `DescribeConfigs` directly (kadm drops `ReadOnly`).
+    `TopicConfigEntry` gains `sensitive` and `source` (`topic`, `broker`, `cluster`,
+    `static-broker`, `default`); `isDefault` = not set on the topic.
+  - `TopicInfoDialog.tsx`: "override" / source / "read-only" badges, sensitive values
+    masked, no edit for read-only or sensitive keys.
+  - Side fix found on the way: the edit (pencil) button was `opacity-0
+    group-hover:opacity-100` with no `group` ancestor, so it was never visible (it was still
+    clickable). The row now has `group`.
+  - `wailsjs` models updated.
+- **`7bee008` fix(stream): keep receiving messages for background tabs and in settings
+  (B26).** New `widgets/stream-pane/model/useStreamSubscriptions.ts`, called once in
+  `MainPage` (before the Settings early return). Subscribes `stream:<id>` and
+  `stream-status:<id>` for every session for its lifetime, one animation-frame merge for all
+  sessions, paused sessions ignored. Replaces the active-only subscription in `StreamPane`
+  and the status hook in `SessionTabBar`.
+- **`b1803cf` perf(topics): virtualize the topic list (B22).** `TopicsTab.tsx` flattens
+  pinned/group/ungrouped sections into one row model rendered with `@tanstack/react-virtual`
+  (dynamic row measurement). The same model drives keyboard navigation, and the focused row
+  is scrolled into view. The list is named "Topics" for assistive tech.
 
 Everything else is under `e2e/`.
 

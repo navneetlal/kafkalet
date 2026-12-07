@@ -1,75 +1,79 @@
 
 Running 3 tests using 1 worker
 
-  ✓  1 perf.spec.ts:104:1 › time to list 500+ topics (1.1s)
-UI shows 10000 messages (topic has 60,000; frontend buffer caps at 10,000)
-  ✓  2 perf.spec.ts:128:1 › observe 60k messages: time, memory, responsiveness (8.3s)
+  ✓  1 perf.spec.ts:105:1 › time to list 500+ topics (2.0s)
+UI shows [33m10000[39m messages (topic has 60,000; frontend buffer caps at 10,000)
+  ✓  2 perf.spec.ts:133:1 › observe 60k messages: time, memory, responsiveness (7.0s)
 {
   "idle": {
-    "goRssMB": 65,
+    "goRssMB": 94,
     "js": {
-      "used": 15,
-      "total": 31,
-      "nodes": 630
+      "used": 14,
+      "total": 32,
+      "nodes": 847
     }
   },
   "topics": {
-    "listMs": 406,
-    "renderedPerfRows": 520,
-    "filterMs": 40,
-    "refreshMs": 206,
-    "domNodes": 69534
+    "listMs": 151,
+    "renderedPerfRows": 36,
+    "listedPerfTopics": 520,
+    "filterMs": 16,
+    "refreshMs": 53,
+    "domNodes": 12922
   },
   "stream60k": {
     "shownCount": 10000,
-    "firstRowMs": 3058,
-    "countSettledMs": 3668,
-    "clickLatencyDuringStreamMs": 597,
+    "firstRowMs": 82,
+    "countSettledMs": 1254,
+    "clickLatencyDuringStreamMs": 288,
     "before": {
-      "goRssMB": 64,
+      "goRssMB": 93,
       "js": {
-        "used": 84,
-        "total": 98,
-        "nodes": 69696
+        "used": 47,
+        "total": 76,
+        "nodes": 13084
       }
     },
     "after": {
-      "goRssMB": 111,
+      "goRssMB": 120,
       "js": {
-        "used": 64,
-        "total": 98,
-        "nodes": 2551
+        "used": 36,
+        "total": 52,
+        "nodes": 1899
       }
     },
-    "peakGoRssMB": 125,
+    "peakGoRssMB": 155,
     "jank": {
-      "frames": 377,
+      "frames": 257,
       "maxFrameGapMs": 33,
       "framesOver50ms": 0,
       "longTasks": 0,
       "longestTaskMs": 0
     },
     "scrollJank": {
-      "frames": 75,
-      "maxFrameGapMs": 17,
+      "frames": 98,
+      "maxFrameGapMs": 33,
       "framesOver50ms": 0,
       "longTasks": 0,
       "longestTaskMs": 0,
       "wheelEvents": 40,
-      "ms": 1242
-    }
+      "ms": 1652
+    },
+    "capNotice": "showing latest 10,000 of 55,371 received"
   },
   "brokerKill": {
-    "killedAtMs": 10067,
-    "restartedAtMs": 30039,
+    "killedAtMs": 10173,
+    "restartedAtMs": 30157,
     "brokerLogEnd": 8000,
     "uiFinalCount": 8000,
-    "maxUiStallMs": 8124,
+    "maxUiStallMs": 9177,
     "toastsShown": [],
-    "producer": "8000 records sent, 199.910040 records/sec (0.04 MB/sec), 2361.29 ms avg latency, 20759.00 ms max latency, 5 ms 50th, 14134 ms 95th, 18739 ms 99th, 20725 ms 99.9th."
+    "producer": "8000 records sent, 199.795210 records/sec (0.04 MB/sec), 1314.67 ms avg latency, 11703.00 ms max latency, 4 ms 50th, 8179 ms 95th, 11311 ms 99th, 11671 ms 99.9th.",
+    "connectionBannerAfterKillMs": 501,
+    "connectionBannerText": "Connection problem — retrying:\ncannot connect to localhost:19093: unable to dial: dial tcp [::1]:19093: connect: connection refused"
   }
 }
-  ✓  3 perf.spec.ts:174:1 › broker killed mid-stream (live producer) (1.2m)
+  ✓  3 perf.spec.ts:183:1 › broker killed mid-stream (live producer) (1.2m)
 
   Slow test file: perf.spec.ts (1.3m)
   Consider splitting slow test files to speed up parallel execution

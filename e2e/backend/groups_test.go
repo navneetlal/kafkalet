@@ -253,7 +253,9 @@ func TestE2E_Groups_ResetActive(t *testing.T) {
 		t.Errorf("ResetConsumerGroup on an ACTIVE group reported success")
 	} else {
 		errMsg(t, "reset/active-group", err)
-		if !strings.Contains(strings.ToLower(err.Error()), "active") && !strings.Contains(strings.ToLower(err.Error()), "member") {
+		// B20: name the cause and the remedy, not a raw UNKNOWN_MEMBER_ID.
+		low := strings.ToLower(err.Error())
+		if !strings.Contains(low, "active member") || !strings.Contains(low, "stop its consumers") {
 			t.Errorf("error does not tell the user the group is active / must be stopped first: %v", err)
 		}
 	}

@@ -10,6 +10,7 @@ import { execFileSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { allListedTopics } from './helpers'
 
 const E2E = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SHOTS = join(E2E, 'screenshots')
@@ -144,10 +145,9 @@ test('second profile with SCRAM broker, switch profiles', async () => {
 test('browse and filter topics (list matches broker)', async () => {
   await page.getByRole('option', { name: /local-plain/ }).click()
   await expect(page.getByText('e2e.json', { exact: true })).toBeVisible()
-  const cli = cliTopics().filter((t) => !t.startsWith('__'))
-  for (const t of cli) {
-    await expect(page.getByText(t, { exact: true }).first(), `topic ${t} listed`).toBeVisible()
-  }
+  // The list is virtualized: compare the whole scrolled list, not just mounted rows.
+  const cli = cliTopics().filter((t) => !t.startsWith('__')).sort()
+  await expect.poll(async () => (await allListedTopics(page)).sort(), { timeout: 15_000 }).toEqual(cli)
   await shot(page, '06-topics')
   await page.getByPlaceholder('Search topics...').fill('e2e.l')
   await expect(page.getByText('e2e.load', { exact: true })).toBeVisible()
@@ -166,7 +166,7 @@ test('create topic → broker has it with the requested partitions', async () =>
   await shot(page, '08-create-topic')
   await dlg.getByRole('button', { name: 'Create' }).click()
   await expect(dlg).toBeHidden()
-  const listed = page.getByText(TOPIC, { exact: true })
+  const listed = await findTopic(TOPIC)
   const t0 = Date.now()
   const shownAtOnce = await listed.waitFor({ timeout: 5_000 }).then(() => true, () => false)
   if (!shownAtOnce) {
@@ -187,8 +187,15 @@ test('create topic → broker has it with the requested partitions', async () =>
   expect(shownAtOnce, 'B14: created topic listed without a manual refresh').toBe(true)
 })
 
+// Find a topic the way a user does, through the search box: the list is
+// virtualized, so with many topics on the cluster a row may not be mounted.
+async function findTopic(topic: string) {
+  await page.getByPlaceholder('Search topics...').fill(topic)
+  return page.getByRole('option').filter({ has: page.getByText(topic, { exact: true }) })
+}
+
 async function topicMenu(topic: string, item: string) {
-  const row = page.getByRole('option').filter({ has: page.getByText(topic, { exact: true }) })
+  const row = await findTopic(topic)
   await row.hover()
   await row.getByRole('button', { name: 'Topic actions' }).click()
   await page.getByRole('menuitem', { name: item, exact: true }).click()
@@ -235,7 +242,7 @@ test('produce tombstone (null value) for the same key', async () => {
 })
 
 test('stream shows a tombstone as null, distinct from an empty value', async () => {
-  await page.getByText(TOPIC, { exact: true }).click()
+  await (await findTopic(TOPIC)).click()
   const dlg = page.getByRole('dialog', { name: /Observe Topic/ })
   await dlg.getByText('From beginning').click()
   await dlg.getByRole('button', { name: 'Start Observing' }).click()
@@ -267,7 +274,7 @@ test('search finishes (Done) with the exact match count', async () => {
 test('observe (from beginning) creates no group and no commits; filter works', async () => {
   const groupsBefore = cliGroups()
   const endBefore = offsetsEnd()
-  await page.getByText('e2e.json', { exact: true }).click()
+  await (await findTopic('e2e.json')).click()
   const dlg = page.getByRole('dialog', { name: /Observe Topic/ })
   await dlg.getByText('From beginning').click()
   await dlg.getByRole('button', { name: 'Start Observing' }).click()
@@ -291,6 +298,46 @@ test('observe (from beginning) creates no group and no commits; filter works', a
   console.log('export menu items:', await page.getByRole('menuitem').allInnerTexts())
   await shot(page, '11b-export-menu')
   await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: 'Stop session' }).click()
+})
+
+function cliProduce(topic: string, values: string[]) {
+  execFileSync('docker', ['exec', '-i', 'kafkalet-e2e-kafka1', '/opt/kafka/bin/kafka-console-producer.sh', '--bootstrap-server', 'localhost:29092', '--topic', topic],
+    { input: values.join('\n') + '\n', timeout: 60_000 })
+}
+const sessionTab = (topic: string) =>
+  page.getByRole('button').filter({ has: page.getByText(topic, { exact: true }) }).filter({ has: page.getByRole('button', { name: 'Close session' }) })
+
+test('background stream tab and settings view keep receiving (B26)', async () => {
+  // Session 1 on TOPIC (2 records so far), then session 2 becomes the active tab.
+  await (await findTopic(TOPIC)).click()
+  let dlg = page.getByRole('dialog', { name: /Observe Topic/ })
+  await dlg.getByText('From beginning').click()
+  await dlg.getByRole('button', { name: 'Start Observing' }).click()
+  await expect(streamCount(page)).toHaveText('(2)', { timeout: 30_000 })
+  await (await findTopic('e2e.json')).click()
+  dlg = page.getByRole('dialog', { name: /Observe Topic/ })
+  await dlg.getByText('From beginning').click()
+  await dlg.getByRole('button', { name: 'Start Observing' }).click()
+  // The "purchase" filter from the previous test is remembered per topic: match the total.
+  await expect(streamCount(page)).toHaveText(/^\((\d+\/)?200\)$/, { timeout: 30_000 })
+
+  // Records arrive while TOPIC's tab is in the background…
+  cliProduce(TOPIC, ['bg-1', 'bg-2', 'bg-3'])
+  await page.waitForTimeout(3_000)
+  // …and while the settings view replaces the whole main page.
+  await page.getByRole('button', { name: 'Settings (⌘,)' }).click()
+  await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible()
+  cliProduce(TOPIC, ['set-1', 'set-2'])
+  await page.waitForTimeout(3_000)
+  await page.getByRole('button', { name: 'Back' }).click()
+
+  await sessionTab(TOPIC).click()
+  await expect(streamCount(page), 'B26: records received while the tab was hidden are kept').toHaveText('(7)', { timeout: 10_000 })
+  await expect(page.getByText('set-2')).toBeVisible()
+  await shot(page, '11d-background-tab-received')
+  await page.getByRole('button', { name: 'Stop session' }).click()
+  await sessionTab('e2e.json').click()
   await page.getByRole('button', { name: 'Stop session' }).click()
 })
 
@@ -324,7 +371,7 @@ test('delete topic → gone on the broker', async () => {
   await shot(page, '13-delete-topic-confirm')
   await confirm.getByRole('button', { name: 'Delete' }).click()
   await expect.poll(() => cliTopics().includes(TOPIC), { timeout: 20_000 }).toBe(false)
-  const goneAtOnce = await page.getByText(TOPIC, { exact: true }).waitFor({ state: 'detached', timeout: 5_000 }).then(() => true, () => false)
+  const goneAtOnce = await (await findTopic(TOPIC)).waitFor({ state: 'detached', timeout: 5_000 }).then(() => true, () => false)
   test.info().annotations.push({ type: 'deleted-topic-removed-without-refresh', description: String(goneAtOnce) })
   if (!goneAtOnce) {
     console.log('FINDING: deleted topic still listed 5s after Delete')

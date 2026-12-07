@@ -84,26 +84,32 @@ func TestE2E_Topics_CreateAlterDelete(t *testing.T) {
 		byName[e.Name] = e
 	}
 	for k, v := range set {
-		if byName[k].Value != v || byName[k].IsDefault {
-			t.Errorf("GetTopicConfig %s = %+v, want %s non-default", k, byName[k], v)
+		if byName[k].Value != v || byName[k].IsDefault || byName[k].Source != "topic" {
+			t.Errorf("GetTopicConfig %s = %+v, want %s, non-default, source topic", k, byName[k], v)
 		}
 	}
-	if e := byName["segment.bytes"]; !e.IsDefault {
-		t.Logf("segment.bytes (inherited) shown as non-default: %+v", e)
+	// B21: an inherited value is a default for this topic, and says where it comes from.
+	if e := byName["segment.bytes"]; !e.IsDefault || e.Source == "topic" || e.Source == "" || e.Source == "unknown" {
+		t.Errorf("segment.bytes (inherited) = %+v, want IsDefault with a non-topic source", e)
 	}
-	// Broker-level static overrides (offsets/transactions settings exist only on the broker, so use one that applies to topics):
-	if e, ok := byName["min.insync.replicas"]; ok && e.ReadOnly {
-		t.Logf("min.insync.replicas read-only flag set")
-	}
-	readOnly := 0
+	// ReadOnly and Sensitive now come from the broker instead of being hard-coded
+	// false. Kafka reports topic configs as writable and none as sensitive, so
+	// this only records the distribution.
+	sources := map[string]int{}
+	readOnly, sensitive := 0, 0
 	for _, e := range entries {
+		sources[e.Source]++
 		if e.ReadOnly {
 			readOnly++
 		}
+		if e.Sensitive {
+			sensitive++
+		}
+		if e.Source == "" || e.Source == "unknown" {
+			t.Errorf("config %s has no source: %+v", e.Name, e)
+		}
 	}
-	if readOnly == 0 {
-		t.Logf("NOTE: no entry is ever marked read-only (meta.go hard-codes ReadOnly=false)")
-	}
+	t.Logf("config sources %v; read-only %d; sensitive %d (of %d)", sources, readOnly, sensitive, len(entries))
 
 	// Validation / error messages.
 	bad := map[string]func() error{

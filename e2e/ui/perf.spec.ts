@@ -6,6 +6,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { allListedTopics } from './helpers'
 
 const E2E = join(dirname(fileURLToPath(import.meta.url)), '..')
 const TMP = join(E2E, 'results', 'tmp')
@@ -104,9 +105,13 @@ test.afterAll(async () => {
 test('time to list 500+ topics', async () => {
   const t0 = Date.now()
   await page.getByRole('option', { name: /local-plain/ }).click()
-  await expect(page.getByText('e2e.perf.0519', { exact: true })).toBeAttached({ timeout: 30_000 })
+  await expect(page.getByText('e2e.perf.0000', { exact: true })).toBeAttached({ timeout: 30_000 })
   const listMs = Date.now() - t0
   const rows = await page.getByText(/^e2e\.perf\.\d{4}$/).count()
+  const listed = await allListedTopics(page)
+  const perfListed = listed.filter((n) => /^e2e\.perf\.\d{4}$/.test(n)).length
+  expect(perfListed, 'every perf topic reachable by scrolling').toBe(520)
+  expect(rows, 'B22: only a window of rows is mounted').toBeLessThan(100)
   await page.screenshot({ path: join(SHOTS, 'perf-01-529-topics.png') })
 
   // Filter responsiveness: keystroke → list narrowed.
@@ -122,7 +127,7 @@ test('time to list 500+ topics', async () => {
   await page.getByRole('button', { name: 'Refresh topics' }).click()
   await expect(page.getByRole('button', { name: 'Refresh topics' })).toBeEnabled()
   const refreshMs = Date.now() - t2
-  results.topics = { listMs, renderedPerfRows: rows, filterMs, refreshMs, domNodes: (await jsHeapMB(cdp)).nodes }
+  results.topics = { listMs, renderedPerfRows: rows, listedPerfTopics: perfListed, filterMs, refreshMs, domNodes: (await jsHeapMB(cdp)).nodes }
 })
 
 test('observe 60k messages: time, memory, responsiveness', async () => {
