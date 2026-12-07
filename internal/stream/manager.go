@@ -84,6 +84,7 @@ func (m *Manager) StartObserver(b profile.Broker, password, topic string, opts O
 		buildDecode(opts.Registry),
 		decodeKey,
 		func(msg KafkaMessage) { m.emit("stream:"+sessionID, msg) },
+		func(st StreamStatus) { m.emit(StatusEventPrefix+sessionID, st) },
 	)
 	if err != nil {
 		return "", fmt.Errorf("start observer: %w", err)
@@ -110,6 +111,7 @@ func (m *Manager) StartConsumer(b profile.Broker, password, topic string, opts C
 		buildDecode(opts.Registry),
 		decodeKey,
 		func(msg KafkaMessage) { m.emit("stream:"+sessionID, msg) },
+		func(st StreamStatus) { m.emit(StatusEventPrefix+sessionID, st) },
 	)
 	if err != nil {
 		return "", fmt.Errorf("start consumer: %w", err)
@@ -123,56 +125,95 @@ func (m *Manager) StartConsumer(b profile.Broker, password, topic string, opts C
 	return sessionID, nil
 }
 
+// decodedValue is what a value decoder produces for one record.
+type decodedValue struct {
+	text     string // what goes into KafkaMessage.Value
+	encoding string // KafkaMessage.ValueEncoding
+	err      string // KafkaMessage.DecodeError
+}
+
 // buildDecode returns a value-decode function backed by Schema Registry (if reg != nil).
-// When reg is nil the function falls back to safeString (UTF-8 or base64).
-func buildDecode(reg *schema.Registry) func([]byte) string {
-	if reg == nil {
-		return safeString
+// The original bytes are never lost: when a value only looks like Schema Registry
+// wire format (leading 0x00) but can't be decoded — unknown schema id, not Avro at
+// all — it is returned raw (UTF-8 or base64) with DecodeError set.
+func buildDecode(reg *schema.Registry) func([]byte) decodedValue {
+	raw := func(b []byte) decodedValue {
+		return decodedValue{text: safeString(b), encoding: rawEncoding(b)}
 	}
-	return func(raw []byte) string {
-		decoded, ok, err := schema.TryDecodeAvro(reg, raw)
-		if ok {
-			if err != nil {
-				return fmt.Sprintf("[avro decode error: %v]", err)
-			}
-			return decoded
+	if reg == nil {
+		return raw
+	}
+	return func(b []byte) decodedValue {
+		if b == nil {
+			return raw(b)
 		}
-		return safeString(raw)
+		decoded, ok, err := schema.TryDecodeAvro(reg, b)
+		switch {
+		case !ok:
+			return raw(b)
+		case err != nil:
+			d := raw(b)
+			d.err = fmt.Sprintf("avro: %v", err)
+			return d
+		default:
+			return decodedValue{text: decoded, encoding: "avro"}
+		}
 	}
 }
 
-// buildKeyDecode returns a key-decode function backed by Schema Registry.
-// Returns (displayKey, decodedKey) where:
-// - displayKey: What to show in UI (decoded if available, otherwise hex/utf8)
-// - decodedKey: Decoded Avro JSON, or hex for binary, or empty
-func buildKeyDecode(reg *schema.Registry, topic string) func([]byte) (string, string) {
-	if reg == nil {
-		return func(raw []byte) (string, string) {
-			s := safeString(raw)
-			return s, ""
+// decodedKey is what a key decoder produces for one record.
+type decodedKey struct {
+	raw      string // KafkaMessage.Key: lossless UTF-8 or base64
+	decoded  string // KafkaMessage.DecodedKey: Avro JSON, hex for binary, or ""
+	encoding string // KafkaMessage.KeyEncoding
+}
+
+// buildKeyDecode returns a key-decode function, backed by Schema Registry when
+// reg != nil. Key is always the lossless raw form (same with or without a
+// registry); DecodedKey is the display form: Avro JSON, else hex for binary.
+func buildKeyDecode(reg *schema.Registry, topic string) func([]byte) decodedKey {
+	return func(b []byte) decodedKey {
+		k := decodedKey{raw: safeString(b), encoding: rawEncoding(b)}
+		if len(b) == 0 {
+			return k
 		}
+		if reg != nil {
+			if decoded, ok, err := schema.TryDecodeAvroKey(reg, topic, b); ok && err == nil {
+				k.decoded = decoded
+				return k
+			}
+		}
+		if !utf8.Valid(b) {
+			k.decoded = toHex(b)
+		}
+		return k
 	}
-	
-	return func(raw []byte) (string, string) {
-		if len(raw) == 0 {
-			return "", ""
-		}
+}
 
-		// Try Avro decoding
-		decoded, ok, err := schema.TryDecodeAvroKey(reg, topic, raw)
-		if ok && err == nil {
-			return decoded, decoded
-		}
+// NewRecordDecoder returns a function that turns a record into the frontend
+// payload, decoding via Schema Registry when reg != nil. Shared with search so
+// both report keys/values, encodings and decode errors the same way.
+func NewRecordDecoder(reg *schema.Registry, topic string) func(*kgo.Record) KafkaMessage {
+	decode, decodeKey := buildDecode(reg), buildKeyDecode(reg, topic)
+	return func(r *kgo.Record) KafkaMessage { return toMessage(r, decode, decodeKey) }
+}
 
-		// Fall back to hex for binary data
-		if !utf8.Valid(raw) {
-			hexStr := toHex(raw)
-			return hexStr, hexStr
-		}
-
-		// UTF-8 string
-		s := string(raw)
-		return s, ""
+// toMessage builds the frontend payload for a record.
+func toMessage(r *kgo.Record, decode func([]byte) decodedValue, decodeKey func([]byte) decodedKey) KafkaMessage {
+	k := decodeKey(r.Key)
+	v := decode(r.Value)
+	return KafkaMessage{
+		Topic:         r.Topic,
+		Partition:     r.Partition,
+		Offset:        r.Offset,
+		Key:           k.raw,
+		DecodedKey:    k.decoded,
+		KeyEncoding:   k.encoding,
+		Value:         v.text,
+		ValueEncoding: v.encoding,
+		DecodeError:   v.err,
+		Timestamp:     r.Timestamp,
+		Headers:       convertHeaders(r.Headers),
 	}
 }
 

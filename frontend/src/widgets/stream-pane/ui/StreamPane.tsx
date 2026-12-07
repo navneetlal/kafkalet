@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Square, Trash2, CheckCheck, Loader2, Download, SendHorizonal, Pause, Play } from 'lucide-react'
+import { Square, Trash2, CheckCheck, Loader2, Download, SendHorizonal, Pause, Play, AlertTriangle } from 'lucide-react'
 
 import { Button } from '@/shared/ui/button'
 import { IconButton } from '@/shared/ui/icon-button'
@@ -11,7 +11,7 @@ import {
   DropdownMenuTrigger,
 } from '@/shared/ui/dropdown-menu'
 import { EventsOn, StopSession, CommitSession, PauseSession, ResumeSession } from '@shared/api'
-import { useSessionStore } from '@entities/session'
+import { useSessionStore, MAX_MESSAGES } from '@entities/session'
 import { useSearchStore } from '@entities/search'
 import { SearchResultsPane } from '@features/topic-search'
 import { MessageRow, MessageDetailDialog } from '@entities/message'
@@ -198,6 +198,15 @@ function StreamPaneInner() {
         <span className="ml-1 tabular-nums text-muted-foreground/60">
           ({hasFilter ? `${messages.length}/` : ''}{allMessages.length.toLocaleString()})
         </span>
+        {session.received > allMessages.length && (
+          <span
+            className="tabular-nums text-amber-500"
+            title={`The view keeps the latest ${MAX_MESSAGES.toLocaleString()} messages; older ones were dropped from the view (they are still in Kafka).`}
+            data-testid="message-cap-notice"
+          >
+            showing latest {allMessages.length.toLocaleString()} of {session.received.toLocaleString()} received
+          </span>
+        )}
 
         {commitResult && (
           <span
@@ -300,6 +309,19 @@ function StreamPaneInner() {
           <Square className="h-3.5 w-3.5 fill-current" />
         </IconButton>
       </div>
+
+      {session.status?.state === 'error' && (
+        <div
+          role="alert"
+          className="flex items-center gap-2 border-b border-destructive/40 bg-destructive/10 px-3 py-1.5 text-xs text-destructive shrink-0"
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span className="font-medium">Connection problem — retrying:</span>
+          <span className="truncate font-mono" title={session.status.error}>
+            {session.status.error}
+          </span>
+        </div>
+      )}
 
       {/* Column header with per-column filter + sort */}
       <div

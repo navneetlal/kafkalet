@@ -7,7 +7,14 @@ import type {
 } from '@entities/message'
 import { DEFAULT_SORT, EMPTY_COLUMN_FILTER, EMPTY_GLOBAL_FILTER, getComparator } from '@entities/message'
 
-const MAX_MESSAGES = 10_000
+export const MAX_MESSAGES = 10_000
+
+/** Connection health reported by the backend on `stream-status:<sessionId>`. */
+export interface StreamStatus {
+  state: 'ok' | 'error'
+  error?: string
+  since: string // ISO 8601
+}
 
 export interface StreamSession {
   id: string
@@ -19,7 +26,10 @@ export interface StreamSession {
   mode: 'observer' | 'consumer'
   groupId?: string
   messages: KafkaMessage[]
+  /** Messages received since the session started (or was last cleared); may exceed messages.length when the buffer cap drops old ones. */
+  received: number
   paused?: boolean
+  status?: StreamStatus
 }
 
 interface SessionState {
@@ -29,12 +39,13 @@ interface SessionState {
   filterByTopic: Record<string, ColumnFilterState>
   globalFilterByTopic: Record<string, GlobalContainsFilter>
 
-  addSession: (s: Omit<StreamSession, 'messages'>) => void
+  addSession: (s: Omit<StreamSession, 'messages' | 'received'>) => void
   removeSession: (id: string) => void
   mergeMessages: (sessionId: string, batch: KafkaMessage[]) => void
   setActiveSessionId: (id: string | null) => void
   clearMessages: (sessionId: string) => void
   setSessionPaused: (id: string, paused: boolean) => void
+  setSessionStatus: (id: string, status: StreamStatus) => void
   getSort: (topic: string) => SortState
   setSort: (topic: string, sort: SortState) => void
   getFilter: (topic: string) => ColumnFilterState
@@ -81,9 +92,18 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   addSession: (s) =>
     set((state) => ({
-      sessions: { ...state.sessions, [s.id]: { ...s, messages: [], paused: false } },
+      sessions: { ...state.sessions, [s.id]: { ...s, messages: [], received: 0, paused: false } },
       activeSessionId: s.id,
     })),
+
+  setSessionStatus: (id, status) =>
+    set((state) => {
+      const session = state.sessions[id]
+      if (!session) return state
+      return {
+        sessions: { ...state.sessions, [id]: { ...session, status } },
+      }
+    }),
 
   setSessionPaused: (id, paused) =>
     set((state) => {
@@ -114,7 +134,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const merged = mergeSorted(session.messages, sortedBatch, compare)
       const capped = capMessages(merged, sort)
       return {
-        sessions: { ...state.sessions, [sessionId]: { ...session, messages: capped } },
+        sessions: {
+          ...state.sessions,
+          [sessionId]: { ...session, messages: capped, received: session.received + batch.length },
+        },
       }
     }),
 
@@ -125,7 +148,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const session = state.sessions[sessionId]
       if (!session) return state
       return {
-        sessions: { ...state.sessions, [sessionId]: { ...session, messages: [] } },
+        sessions: { ...state.sessions, [sessionId]: { ...session, messages: [], received: 0 } },
       }
     }),
 

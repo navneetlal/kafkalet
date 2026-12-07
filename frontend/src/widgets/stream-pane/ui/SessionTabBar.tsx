@@ -1,9 +1,12 @@
+import { useEffect } from 'react'
 import { Eye, Users, Search, X } from 'lucide-react'
+import { toast } from 'sonner'
 import { cn } from '@/shared/lib/utils'
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/shared/ui/tooltip'
 import { useSessionStore } from '@entities/session'
+import type { StreamStatus } from '@entities/session'
 import { useSearchStore } from '@entities/search'
-import { StopSession, StopSearch } from '@shared/api'
+import { EventsOn, StopSession, StopSearch } from '@shared/api'
 
 type TabKind = 'stream' | 'search'
 
@@ -13,10 +16,37 @@ interface TabItem {
   topic: string
   mode?: 'observer' | 'consumer'
   groupId?: string
+  error?: string
+}
+
+/**
+ * Subscribes to connection-health events for every stream session (not only
+ * the active one), so a failing background session is visible on its tab.
+ */
+function useStreamStatusEvents(sessionIds: string[]) {
+  const setSessionStatus = useSessionStore((s) => s.setSessionStatus)
+  const key = sessionIds.join(',')
+
+  useEffect(() => {
+    const unsubs = sessionIds.map((id) =>
+      EventsOn(`stream-status:${id}`, (st: StreamStatus) => {
+        const prev = useSessionStore.getState().sessions[id]
+        setSessionStatus(id, st)
+        if (st.state === 'error' && prev?.status?.state !== 'error' && prev) {
+          toast.error(`Stream problem: ${prev.topic}`, {
+            description: `${st.error ?? 'unknown error'} — still retrying`,
+          })
+        }
+      }),
+    )
+    return () => unsubs.forEach((u) => u())
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, setSessionStatus])
 }
 
 export function SessionTabBar() {
   const { sessions, activeSessionId, setActiveSessionId, removeSession } = useSessionStore()
+  useStreamStatusEvents(Object.keys(sessions))
   const searchSessions = useSearchStore((s) => s.sessions)
   const activeSearchId = useSearchStore((s) => s.activeSearchId)
   const setActiveSearchId = useSearchStore((s) => s.setActiveSearchId)
@@ -28,6 +58,7 @@ export function SessionTabBar() {
     topic: s.topic,
     mode: s.mode,
     groupId: s.groupId,
+    error: s.status?.state === 'error' ? s.status.error : undefined,
   }))
 
   const searchTabs: TabItem[] = Object.values(searchSessions).map((s) => ({
@@ -84,6 +115,14 @@ export function SessionTabBar() {
             <Eye className="h-3 w-3 shrink-0 text-primary/70" />
           )}
           <span className="max-w-[120px] truncate font-mono">{tab.topic}</span>
+          {tab.error && (
+            <span
+              className="h-1.5 w-1.5 shrink-0 rounded-full bg-destructive"
+              title={tab.error}
+              aria-label="Connection problem"
+              data-testid="session-error-dot"
+            />
+          )}
           {tab.kind === 'stream' && tab.mode === 'consumer' && tab.groupId && (
             <span className="text-muted-foreground/60 truncate max-w-[80px]">
               {tab.groupId}

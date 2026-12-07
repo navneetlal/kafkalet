@@ -19,14 +19,33 @@ const (
 
 // KafkaMessage is the payload sent to the frontend via Wails events.
 type KafkaMessage struct {
-	Topic      string    `json:"topic"`
-	Partition  int32     `json:"partition"`
-	Offset     int64     `json:"offset"`
-	Key        string    `json:"key"`        // Raw: UTF-8 text, base64, or hex
-	DecodedKey string    `json:"decodedKey"` // Decoded Avro JSON, or hex, or empty
-	Value      string    `json:"value"`      // UTF-8 text, base64, or decoded Avro
-	Timestamp  time.Time `json:"timestamp"`
-	Headers    []Header  `json:"headers"`
+	Topic      string `json:"topic"`
+	Partition  int32  `json:"partition"`
+	Offset     int64  `json:"offset"`
+	Key        string `json:"key"`        // Raw key, lossless: UTF-8 text or base64 (see KeyEncoding)
+	DecodedKey string `json:"decodedKey"` // Decoded Avro JSON, hex for binary keys, or empty
+	// KeyEncoding: "null" (no key), "utf8", or "base64".
+	KeyEncoding string `json:"keyEncoding"`
+	Value       string `json:"value"` // UTF-8 text, base64, or decoded Avro JSON (see ValueEncoding)
+	// ValueEncoding: "null" (tombstone), "utf8", "base64", or "avro".
+	ValueEncoding string `json:"valueEncoding"`
+	// DecodeError is set when the value looked like Schema Registry wire format
+	// but could not be decoded; Value then holds the original bytes.
+	DecodeError string    `json:"decodeError,omitempty"`
+	Timestamp   time.Time `json:"timestamp"`
+	Headers     []Header  `json:"headers"`
+}
+
+// rawEncoding names how safeString rendered b.
+func rawEncoding(b []byte) string {
+	switch {
+	case b == nil:
+		return "null"
+	case utf8.Valid(b):
+		return "utf8"
+	default:
+		return "base64"
+	}
 }
 
 // Header is a single Kafka record header.

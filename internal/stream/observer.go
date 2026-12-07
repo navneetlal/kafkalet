@@ -3,7 +3,6 @@ package stream
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"sync"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -63,28 +62,31 @@ func newObserver(
 	b profile.Broker,
 	password string,
 	consumeOpts []kgo.Opt,
-	decode func([]byte) string,
-	decodeKey func([]byte) (string, string),
+	decode func([]byte) decodedValue,
+	decodeKey func([]byte) decodedKey,
 	emit func(KafkaMessage),
+	status func(StreamStatus),
 ) (*ObserverSession, error) {
-	client, err := broker.NewClient(b, password, consumeOpts...)
+	sessCtx, cancel := context.WithCancel(appCtx)
+	h := newHealth(sessCtx, status)
+	client, err := broker.NewClient(b, password, append(consumeOpts, h.hooks())...)
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf("observer %s: %w", sessionID, err)
 	}
 
-	sessCtx, cancel := context.WithCancel(appCtx)
 	s := &ObserverSession{
-		id:       sessionID,
-		client:   client,
-		cancel:   cancel,
-		pauseCh:  make(chan struct{}),
+		id:      sessionID,
+		client:  client,
+		cancel:  cancel,
+		pauseCh: make(chan struct{}),
 	}
 
-	go s.pollLoop(sessCtx, decode, decodeKey, emit)
+	go s.pollLoop(sessCtx, h, decode, decodeKey, emit)
 	return s, nil
 }
 
-func (s *ObserverSession) pollLoop(ctx context.Context, decode func([]byte) string, decodeKey func([]byte) (string, string), emit func(KafkaMessage)) {
+func (s *ObserverSession) pollLoop(ctx context.Context, h *health, decode func([]byte) decodedValue, decodeKey func([]byte) decodedKey, emit func(KafkaMessage)) {
 	defer s.client.Close()
 
 	for {
@@ -108,22 +110,10 @@ func (s *ObserverSession) pollLoop(ctx context.Context, decode func([]byte) stri
 			return
 		}
 
-		fetches.EachError(func(t string, p int32, err error) {
-			slog.Warn("observer fetch error", "topic", t, "partition", p, "err", err)
-		})
+		h.fetchErrors(fetches)
 
 		fetches.EachRecord(func(r *kgo.Record) {
-			keyDisplay, keyDecoded := decodeKey(r.Key)
-			emit(KafkaMessage{
-				Topic:      r.Topic,
-				Partition:  r.Partition,
-				Offset:     r.Offset,
-				Key:        keyDisplay,
-				DecodedKey: keyDecoded,
-				Value:      decode(r.Value),
-				Timestamp:  r.Timestamp,
-				Headers:    convertHeaders(r.Headers),
-			})
+			emit(toMessage(r, decode, decodeKey))
 		})
 	}
 }

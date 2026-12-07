@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Copy, Check } from 'lucide-react'
+import { Copy, Check, AlertTriangle } from 'lucide-react'
 
 import { Button } from '@/shared/ui/button'
 import {
@@ -10,7 +10,7 @@ import {
 } from '@/shared/ui/dialog'
 import { JsonHighlight } from '@/shared/ui/json-highlight'
 import { formatTimestamp, formatRelativeTime } from '@shared/lib/formatters'
-import type { KafkaMessage } from '../model/types'
+import type { KafkaMessage, PayloadEncoding } from '../model/types'
 
 interface Props {
   message: KafkaMessage | null
@@ -32,6 +32,25 @@ function CopyButton({ text }: { text: string }) {
     <Button variant="ghost" size="icon" className="h-6 w-6" onClick={handleCopy}>
       {copied ? <Check className="h-3 w-3 text-green-500" /> : <Copy className="h-3 w-3" />}
     </Button>
+  )
+}
+
+/** Placeholder for an empty display string: distinguishes a null key/value from a zero-length one. */
+function EmptyPlaceholder({ encoding, nullLabel }: { encoding?: PayloadEncoding; nullLabel: string }) {
+  return (
+    <span className="text-muted-foreground/50 italic">{encoding === 'null' ? nullLabel : 'empty'}</span>
+  )
+}
+
+/** Small badge naming a non-obvious encoding (base64 / avro). */
+function EncodingBadge({ encoding }: { encoding?: PayloadEncoding }) {
+  if (encoding !== 'base64' && encoding !== 'avro') return null
+  return (
+    <span className="rounded bg-muted px-1 text-[10px] text-muted-foreground" title={
+      encoding === 'base64' ? 'Binary data shown as base64' : 'Decoded via Schema Registry (Avro)'
+    }>
+      {encoding}
+    </span>
   )
 }
 
@@ -95,6 +114,7 @@ export function MessageDetailDialog({ message, decodedValue, decodedKey, open, o
           <div className="space-y-1">
             <div className="flex items-center gap-2">
               <span className="font-medium text-muted-foreground uppercase tracking-wide">Key</span>
+              {(showRawKey || !hasDecodedKey) && <EncodingBadge encoding={message.keyEncoding} />}
               <div className="flex items-center gap-1 ml-auto">
                 {hasDecodedKey && (
                   <Button
@@ -110,7 +130,7 @@ export function MessageDetailDialog({ message, decodedValue, decodedKey, open, o
               </div>
             </div>
             <div className="bg-muted/30 rounded p-2 font-mono">
-              {displayKey || <span className="text-muted-foreground/50 italic">empty</span>}
+              {displayKey || <EmptyPlaceholder encoding={message.keyEncoding} nullLabel="null (no key)" />}
             </div>
           </div>
 
@@ -118,6 +138,7 @@ export function MessageDetailDialog({ message, decodedValue, decodedKey, open, o
           <div className="space-y-1">
             <div className="flex items-center gap-2">
               <span className="font-medium text-muted-foreground uppercase tracking-wide">Value</span>
+              {(showRawValue || !hasDecodedValue) && <EncodingBadge encoding={message.valueEncoding} />}
               <div className="flex items-center gap-1 ml-auto">
                 {hasDecodedValue && (
                   <Button
@@ -132,10 +153,21 @@ export function MessageDetailDialog({ message, decodedValue, decodedKey, open, o
                 <CopyButton text={prettyValue} />
               </div>
             </div>
+            {message.decodeError && (
+              <div
+                role="alert"
+                className="flex items-start gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-amber-600 dark:text-amber-400"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-px" />
+                <span>
+                  Could not decode with Schema Registry ({message.decodeError}). Showing the original bytes.
+                </span>
+              </div>
+            )}
             <pre className="bg-muted/30 rounded p-2 font-mono text-xs overflow-auto max-h-64 whitespace-pre-wrap break-all">
               {prettyValue
                 ? <JsonHighlight code={prettyValue} />
-                : <span className="text-muted-foreground/50 italic">empty</span>}
+                : <EmptyPlaceholder encoding={message.valueEncoding} nullLabel="null (tombstone)" />}
             </pre>
           </div>
 

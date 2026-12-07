@@ -3,7 +3,6 @@ package stream
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"sync"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -70,34 +69,38 @@ func newConsumer(
 	topic string,
 	groupID string,
 	resetOffset kgo.Offset,
-	decode func([]byte) string,
-	decodeKey func([]byte) (string, string),
+	decode func([]byte) decodedValue,
+	decodeKey func([]byte) decodedKey,
 	emit func(KafkaMessage),
+	status func(StreamStatus),
 ) (*ConsumerSession, error) {
+	sessCtx, cancel := context.WithCancel(appCtx)
+	h := newHealth(sessCtx, status)
 	client, err := broker.NewClient(b, password,
 		kgo.ConsumerGroup(groupID),
 		kgo.ConsumeTopics(topic),
 		kgo.ConsumeResetOffset(resetOffset),
 		kgo.DisableAutoCommit(),
+		h.hooks(),
 	)
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf("consumer %s: %w", sessionID, err)
 	}
 
-	sessCtx, cancel := context.WithCancel(appCtx)
 	s := &ConsumerSession{
-		id:       sessionID,
-		groupID:  groupID,
-		client:   client,
-		cancel:   cancel,
-		pauseCh:  make(chan struct{}),
+		id:      sessionID,
+		groupID: groupID,
+		client:  client,
+		cancel:  cancel,
+		pauseCh: make(chan struct{}),
 	}
 
-	go s.pollLoop(sessCtx, decode, decodeKey, emit)
+	go s.pollLoop(sessCtx, h, decode, decodeKey, emit)
 	return s, nil
 }
 
-func (s *ConsumerSession) pollLoop(ctx context.Context, decode func([]byte) string, decodeKey func([]byte) (string, string), emit func(KafkaMessage)) {
+func (s *ConsumerSession) pollLoop(ctx context.Context, h *health, decode func([]byte) decodedValue, decodeKey func([]byte) decodedKey, emit func(KafkaMessage)) {
 	defer s.client.Close()
 
 	for {
@@ -121,24 +124,12 @@ func (s *ConsumerSession) pollLoop(ctx context.Context, decode func([]byte) stri
 			return
 		}
 
-		fetches.EachError(func(t string, p int32, err error) {
-			slog.Warn("consumer fetch error", "topic", t, "partition", p, "err", err)
-		})
+		h.fetchErrors(fetches)
 
 		fetches.EachRecord(func(r *kgo.Record) {
 			// Mark the record so it can be committed via CommitUncommittedOffsets.
 			s.client.MarkCommitRecords(r)
-			keyDisplay, keyDecoded := decodeKey(r.Key)
-			emit(KafkaMessage{
-				Topic:      r.Topic,
-				Partition:  r.Partition,
-				Offset:     r.Offset,
-				Key:        keyDisplay,
-				DecodedKey: keyDecoded,
-				Value:      decode(r.Value),
-				Timestamp:  r.Timestamp,
-				Headers:    convertHeaders(r.Headers),
-			})
+			emit(toMessage(r, decode, decodeKey))
 		})
 	}
 }

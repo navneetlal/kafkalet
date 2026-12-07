@@ -1,4 +1,5 @@
 import { memo } from 'react'
+import { AlertTriangle } from 'lucide-react'
 import { formatRelativeTime } from '@shared/lib/formatters'
 import { cn } from '@/shared/lib/utils'
 import type { KafkaMessage } from '../model/types'
@@ -37,10 +38,23 @@ export const MessageRow = memo(function MessageRow({ message, style, decodedValu
       <span className="font-mono truncate pr-2">
         {keyDisplay
           ? <span className="bg-muted/50 rounded px-1 text-foreground/70">{keyDisplay}</span>
-          : <span className="text-muted-foreground/40">—</span>}
+          : message.keyEncoding === 'utf8'
+            ? <span className="text-muted-foreground/50 italic">empty</span>
+            : <span className="text-muted-foreground/40">—</span>}
       </span>
-      <span className="font-mono text-foreground/85 truncate">
-        {value || <span className="text-muted-foreground/50 italic">empty</span>}
+      <span className="flex items-center gap-1 font-mono text-foreground/85 min-w-0">
+        {message.decodeError && (
+          <span title={message.decodeError} aria-label="Decode error" data-testid="decode-error">
+            <AlertTriangle className="h-3 w-3 shrink-0 text-amber-500" />
+          </span>
+        )}
+        <span className="truncate">
+          {value || (
+            <span className="text-muted-foreground/50 italic">
+              {message.valueEncoding === 'null' ? 'null (tombstone)' : 'empty'}
+            </span>
+          )}
+        </span>
       </span>
     </div>
   )
