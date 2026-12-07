@@ -178,15 +178,38 @@ func TestE2E_Credentials_DeleteBrokerCleansKeychain(t *testing.T) {
 	}
 	ta := newTestApp(t)
 	c := ta.addBroker(t, "to-delete", brokerOpts{addrs: []string{fx.ScramBootstrap}, mech: "SCRAM-SHA-512", user: fx.ScramAdminUser, pass: marker("DEL")})
-	acct := fmt.Sprintf("profile:%s:broker:%s:cred:%s:password", c.profileID, c.brokerID, c.credID)
-	if !keychainHas(acct) {
-		t.Fatalf("credential not stored")
+	// The other per-broker secrets, stored the way the broker form does.
+	for name, set := range map[string]func(p, b, pw string) error{
+		"truststore":    ta.SetTruststorePassword,
+		"sr":            ta.SetSchemaRegistryPassword,
+		"sr-truststore": ta.SetSchemaRegistryTruststorePassword,
+	} {
+		if err := set(c.profileID, c.brokerID, marker("DEL-"+name)); err != nil {
+			t.Fatalf("set %s password: %v", name, err)
+		}
+	}
+	accts := map[string]string{
+		"sasl-password (named credential)": fmt.Sprintf("profile:%s:broker:%s:cred:%s:password", c.profileID, c.brokerID, c.credID),
+		"truststore-password":              fmt.Sprintf("profile:%s:broker:%s:truststore", c.profileID, c.brokerID),
+		"sr-password":                      fmt.Sprintf("profile:%s:broker:%s:schema-registry", c.profileID, c.brokerID),
+		"sr-truststore-password":           fmt.Sprintf("profile:%s:broker:%s:schema-registry-truststore", c.profileID, c.brokerID),
+	}
+	for kind, a := range accts {
+		if !keychainHas(a) {
+			t.Fatalf("%s not stored (account %s)", kind, a)
+		}
 	}
 	if err := ta.DeleteBroker(c.profileID, c.brokerID); err != nil {
 		t.Fatal(err)
 	}
-	if keychainHas(acct) {
-		t.Errorf("DeleteBroker left the named-credential password in the keychain")
+	var orphans []string
+	for kind, a := range accts {
+		if keychainHas(a) {
+			orphans = append(orphans, kind)
+		}
+	}
+	if len(orphans) > 0 {
+		t.Errorf("DeleteBroker left secrets behind in the keychain: %v", orphans)
 	}
 }
 

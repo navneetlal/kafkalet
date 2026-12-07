@@ -1,65 +1,68 @@
 {
   "idle": {
-    "goRssMB": 65,
+    "goRssMB": 84,
     "js": {
-      "used": 15,
-      "total": 31,
-      "nodes": 630
+      "used": 18,
+      "total": 33,
+      "nodes": 829
     }
   },
   "topics": {
-    "listMs": 406,
+    "listMs": 428,
     "renderedPerfRows": 520,
-    "filterMs": 40,
-    "refreshMs": 206,
-    "domNodes": 69534
+    "filterMs": 41,
+    "refreshMs": 89,
+    "domNodes": 69702
   },
   "stream60k": {
     "shownCount": 10000,
-    "firstRowMs": 3058,
-    "countSettledMs": 3668,
-    "clickLatencyDuringStreamMs": 597,
+    "firstRowMs": 91,
+    "countSettledMs": 1175,
+    "clickLatencyDuringStreamMs": 258,
     "before": {
-      "goRssMB": 64,
+      "goRssMB": 82,
       "js": {
-        "used": 84,
-        "total": 98,
-        "nodes": 69696
+        "used": 96,
+        "total": 111,
+        "nodes": 69864
       }
     },
     "after": {
-      "goRssMB": 111,
+      "goRssMB": 127,
       "js": {
-        "used": 64,
-        "total": 98,
-        "nodes": 2551
+        "used": 35,
+        "total": 51,
+        "nodes": 1818
       }
     },
-    "peakGoRssMB": 125,
+    "peakGoRssMB": 133,
     "jank": {
-      "frames": 377,
+      "frames": 229,
       "maxFrameGapMs": 33,
       "framesOver50ms": 0,
       "longTasks": 0,
       "longestTaskMs": 0
     },
     "scrollJank": {
-      "frames": 75,
-      "maxFrameGapMs": 17,
+      "frames": 78,
+      "maxFrameGapMs": 33,
       "framesOver50ms": 0,
       "longTasks": 0,
       "longestTaskMs": 0,
       "wheelEvents": 40,
-      "ms": 1242
-    }
+      "ms": 1307
+    },
+    "capNotice": "showing latest 10,000 of 60,000 received"
   },
   "brokerKill": {
-    "killedAtMs": 10067,
-    "restartedAtMs": 30039,
+    "killedAtMs": 10033,
+    "restartedAtMs": 30026,
     "brokerLogEnd": 8000,
     "uiFinalCount": 8000,
-    "maxUiStallMs": 8124,
+    "maxUiStallMs": 8348,
     "toastsShown": [],
-    "producer": "8000 records sent, 199.910040 records/sec (0.04 MB/sec), 2361.29 ms avg latency, 20759.00 ms max latency, 5 ms 50th, 14134 ms 95th, 18739 ms 99th, 20725 ms 99.9th."
+    "producer": "8000 records sent, 199.940018 records/sec (0.04 MB/sec), 919.85 ms avg latency, 9021.00 ms max latency, 2 ms 50th, 6476 ms 95th, 8633 ms 99th, 8995 ms 99.9th.",
+    "connectionBannerAfterKillMs": 509,
+    "connectionBannerText": "Connection problem — retrying:\ncannot connect to localhost:19093: unable to dial: dial tcp [::1]:19093: connect: connection refused"
   }
 }

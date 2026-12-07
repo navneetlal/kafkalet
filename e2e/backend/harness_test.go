@@ -227,6 +227,32 @@ func (l *eventLog) streamMsgs(sessionID string) []stream.KafkaMessage {
 	return out
 }
 
+// streamStatuses returns the connection-health events of a stream session.
+func (l *eventLog) streamStatuses(sessionID string) []stream.StreamStatus {
+	raw := l.get(stream.StatusEventPrefix + sessionID)
+	out := make([]stream.StreamStatus, 0, len(raw))
+	for _, r := range raw {
+		out = append(out, r.(stream.StreamStatus))
+	}
+	return out
+}
+
+// waitStreamError polls until the session reported an "error" status.
+func (l *eventLog) waitStreamError(sessionID string, timeout time.Duration) (stream.StreamStatus, bool) {
+	deadline := time.Now().Add(timeout)
+	for {
+		for _, st := range l.streamStatuses(sessionID) {
+			if st.State == "error" {
+				return st, true
+			}
+		}
+		if time.Now().After(deadline) {
+			return stream.StreamStatus{}, false
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 // waitStream polls until at least n messages arrived or the timeout elapses.
 func (l *eventLog) waitStream(sessionID string, n int, timeout time.Duration) []stream.KafkaMessage {
 	deadline := time.Now().Add(timeout)

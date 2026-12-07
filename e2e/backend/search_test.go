@@ -36,6 +36,10 @@ func TestE2E_Search(t *testing.T) {
 			TimestampFrom: ms(fx.TimestampBase.Add(3 * time.Hour)), TimestampTo: ms(fx.TimestampBase.Add(6 * time.Hour))}, 3},
 		{"sparse-topic-empty-partitions", plain, search.SearchRequest{Topic: fx.TopicSparse, ValuePattern: "needle"}, fx.CountSparse},
 		{"avro-decoded-value", withSR, search.SearchRequest{Topic: fx.TopicAvro, ValuePattern: "customer-0"}, fx.CountAvro},
+		{"empty-time-range", plain, search.SearchRequest{Topic: fx.TopicTimestamps, ValuePattern: "hour",
+			TimestampFrom: ms(fx.TimestampBase.Add(48 * time.Hour))}, 0},
+		{"caller-chosen-session-id", plain, search.SearchRequest{Topic: fx.TopicJSON, KeyPattern: "user-00", ValuePattern: "purchase",
+			SessionID: uniqueName("e2e-search-sid")}, 3},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -45,6 +49,9 @@ func TestE2E_Search(t *testing.T) {
 				t.Fatalf("StartSearch: %v", err)
 			}
 			defer ta.StopSearch(sid)
+			if tc.req.SessionID != "" && sid != tc.req.SessionID {
+				t.Errorf("session id = %q, want the requested %q", sid, tc.req.SessionID)
+			}
 			prog, matches, done := ta.events.waitSearchDone(sid, 20*time.Second)
 			t.Logf("done=%v scanned=%d est=%d matched=%d in %s", done, prog.Scanned, prog.TotalEst, len(matches), time.Since(start).Round(time.Millisecond))
 			if !done {
@@ -52,6 +59,9 @@ func TestE2E_Search(t *testing.T) {
 			}
 			if tc.wantCount >= 0 && len(matches) != tc.wantCount {
 				t.Errorf("matches = %d, want %d", len(matches), tc.wantCount)
+			}
+			if prog.Error != "" {
+				t.Errorf("search finished with error %q", prog.Error)
 			}
 		})
 	}

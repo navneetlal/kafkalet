@@ -168,6 +168,10 @@ test('observe 60k messages: time, memory, responsiveness', async () => {
   await page.waitForTimeout(500)
   r.scrollJank = { ...(await stopJank(page)), wheelEvents: 40, ms: Date.now() - s0 }
   console.log('UI shows', last, 'messages (topic has 60,000; frontend buffer caps at 10,000)')
+  // B15: the cap must be visible, with the real received count.
+  const notice = page.getByTestId('message-cap-notice')
+  r.capNotice = await notice.innerText().catch(() => null)
+  await expect(notice).toHaveText('showing latest 10,000 of 60,000 received')
   await page.getByRole('button', { name: 'Stop session' }).click()
 })
 
@@ -192,11 +196,16 @@ test('broker killed mid-stream (live producer)', async () => {
 
   const timeline: { t: number; n: number }[] = []
   const t0 = Date.now()
-  let killedAt = 0, restartedAt = 0, shotTaken = false
+  let killedAt = 0, restartedAt = 0, shotTaken = false, bannerAt = 0, bannerText = ''
+  const banner = page.getByRole('alert').filter({ hasText: 'Connection problem' })
   while (Date.now() - t0 < 60_000) {
     const el = Date.now() - t0
     if (!killedAt && el > 10_000) { execFileSync('docker', ['kill', 'kafkalet-e2e-kafka2']); killedAt = el }
     if (killedAt && !restartedAt && el > 30_000) { execFileSync('docker', ['start', 'kafkalet-e2e-kafka2']); restartedAt = el }
+    if (killedAt && !bannerAt && (await banner.isVisible().catch(() => false))) {
+      bannerAt = el
+      bannerText = await banner.innerText().catch(() => '')
+    }
     timeline.push({ t: el, n: await countValue(page).catch(() => 0) })
     if (killedAt && !shotTaken && el > killedAt + 5_000) { await page.screenshot({ path: join(SHOTS, 'perf-03-broker-killed.png') }); shotTaken = true }
     await page.waitForTimeout(250)
@@ -215,8 +224,11 @@ test('broker killed mid-stream (live producer)', async () => {
   results.brokerKill = {
     killedAtMs: killedAt, restartedAtMs: restartedAt, brokerLogEnd: end, uiFinalCount: finalUI,
     maxUiStallMs: maxStall, toastsShown: toasts, producer: prodOut.trim().split('\n').pop(),
+    connectionBannerAfterKillMs: bannerAt ? bannerAt - killedAt : null, connectionBannerText: bannerText,
   }
   await page.getByRole('button', { name: 'Stop session' }).click()
   kafka('kafkalet-e2e-kafka1', 'kafka-topics.sh', '--delete', '--topic', LIVE)
   expect(finalUI).toBe(end)
+  expect(bannerAt, 'B11: connection-problem banner shown after the broker was killed').toBeGreaterThan(0)
+  expect(bannerText).toContain('19093')
 })

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -136,6 +137,10 @@ func TestE2E_Topics_CreateAlterDelete(t *testing.T) {
 	if err := ta.DeleteTopic(c.profileID, c.brokerID, name); err != nil {
 		t.Fatalf("DeleteTopic: %v", err)
 	}
+	// Immediately, as the UI does (B14).
+	if topics, _ = ta.ListTopics(c.profileID, c.brokerID); hasTopic(topics, name) {
+		t.Errorf("deleted topic still in ListTopics right after DeleteTopic")
+	}
 	deadline := time.Now().Add(15 * time.Second)
 	for slices.Contains(cliTopics(t, fx.ContainerKafka1), name) && time.Now().Before(deadline) {
 		time.Sleep(500 * time.Millisecond)
@@ -203,6 +208,33 @@ func TestE2E_Topics_UpdateBrokerTakesEffect(t *testing.T) {
 		t.Errorf("after editing the broker's address/TLS and refreshing, the app still talks to the OLD cluster (sees %s=%v, %s=%v)",
 			fx.TopicJSON, hasTopic(after, fx.TopicJSON), fx.TopicTLS, hasTopic(after, fx.TopicTLS))
 	}
+}
+
+// B14: the UI re-lists topics straight after create/delete and caches the
+// answer for 30s. Repeat the cycle so a lagging broker is likely to answer.
+func TestE2E_Topics_ListFreshAfterCreateDelete(t *testing.T) {
+	ta := newTestApp(t)
+	c := ta.addBroker(t, "plain", plainOpts())
+	stale := 0
+	const rounds = 5
+	for i := 0; i < rounds; i++ {
+		name := uniqueName(fmt.Sprintf("e2e.fresh%d", i))
+		if err := ta.CreateTopic(c.profileID, c.brokerID, broker.CreateTopicRequest{Name: name, Partitions: 3, ReplicationFactor: 3}); err != nil {
+			t.Fatalf("CreateTopic: %v", err)
+		}
+		if topics, err := ta.ListTopics(c.profileID, c.brokerID); err != nil || !hasTopic(topics, name) {
+			stale++
+			t.Errorf("round %d: created topic missing from ListTopics (err %v)", i, err)
+		}
+		if err := ta.DeleteTopic(c.profileID, c.brokerID, name); err != nil {
+			t.Fatalf("DeleteTopic: %v", err)
+		}
+		if topics, err := ta.ListTopics(c.profileID, c.brokerID); err != nil || hasTopic(topics, name) {
+			stale++
+			t.Errorf("round %d: deleted topic still in ListTopics (err %v)", i, err)
+		}
+	}
+	t.Logf("%d stale listings in %d create/delete rounds", stale, rounds)
 }
 
 func hasTopic(ts []broker.Topic, name string) bool {

@@ -280,17 +280,14 @@ func TestE2E_Observer_WorksWithoutGroupACL(t *testing.T) {
 		return
 	}
 	defer ta.StopSession(csid)
-	time.Sleep(10 * time.Second)
+	st, ok := ta.events.waitStreamError(csid, 15*time.Second)
 	got := ta.events.streamMsgs(csid)
-	var other []string
-	for _, n := range ta.events.names() {
-		if strings.Contains(n, csid) && !strings.HasPrefix(n, "stream:") {
-			other = append(other, n)
-		}
+	t.Logf("consumer without group ACL: %d messages, status %+v", len(got), st)
+	if len(got) == 0 && !ok {
+		t.Errorf("consumer mode without GROUP ACL fails silently: StartConsumer returned a session, no messages and no error status (GROUP_AUTHORIZATION_FAILED only goes to the log)")
 	}
-	t.Logf("consumer without group ACL: %d messages, non-message events %v", len(got), other)
-	if len(got) == 0 && len(other) == 0 {
-		t.Errorf("consumer mode without GROUP ACL fails silently: StartConsumer returned a session, no messages and no error event (GROUP_AUTHORIZATION_FAILED only goes to the log)")
+	if ok && !strings.Contains(st.Error, "GROUP_AUTHORIZATION_FAILED") {
+		t.Errorf("error status does not name the group authorization failure: %q", st.Error)
 	}
 }
 
@@ -466,18 +463,24 @@ func TestE2E_Decode_BinaryNonUTF8(t *testing.T) {
 				t.Fatalf("got %d/%d", len(msgs), fx.CountBinary)
 			}
 			dumpStream(t, fmt.Sprintf("stream-%s-%s.json", fx.TopicBinary, name), msgs)
-			lost := 0
+			lost, decodeErrs := 0, 0
 			for _, m := range msgs {
 				want := fx.BinaryMsg(int(m.Offset))
-				// The UI has no encoding flag; the only recoverable representations are base64 or hex.
-				if !recoverable(m.Value, want.Value) {
+				// key/value + keyEncoding/valueEncoding must give back the exact bytes.
+				if got, ok := fromEncoding(m.Value, m.ValueEncoding); !ok || !bytes.Equal(got, want.Value) {
 					lost++
 					if lost <= 3 {
-						t.Logf("offset %d value shown as %q: original bytes %x not recoverable", m.Offset, m.Value, want.Value)
+						t.Logf("offset %d value shown as %q (%s): original bytes %x not recoverable", m.Offset, m.Value, m.ValueEncoding, want.Value)
 					}
 				}
-				if !recoverable(m.Key, want.Key) {
-					t.Errorf("offset %d key %q not recoverable from %x", m.Offset, m.Key, want.Key)
+				if got, ok := fromEncoding(m.Key, m.KeyEncoding); !ok || !bytes.Equal(got, want.Key) {
+					t.Errorf("offset %d key %q (%s) not recoverable from %x", m.Offset, m.Key, m.KeyEncoding, want.Key)
+				}
+				if m.DecodeError != "" {
+					decodeErrs++
+					if !withSR || len(want.Value) == 0 || want.Value[0] != 0 {
+						t.Errorf("offset %d: unexpected decodeError %q", m.Offset, m.DecodeError)
+					}
 				}
 				if len(m.Headers) != 1 || !recoverable(m.Headers[0].Value, want.Headers[0].Value) {
 					t.Errorf("offset %d header %+v not recoverable", m.Offset, m.Headers)
@@ -486,8 +489,24 @@ func TestE2E_Decode_BinaryNonUTF8(t *testing.T) {
 			if lost > 0 {
 				t.Errorf("%d/%d binary values are displayed in a form the original bytes cannot be recovered from", lost, len(msgs))
 			}
-			t.Logf("sample: key=%q value=%q", msgs[1].Key, msgs[1].Value)
+			t.Logf("sample: key=%q (%s) value=%q (%s); %d values flagged with decodeError",
+				msgs[1].Key, msgs[1].KeyEncoding, msgs[1].Value, msgs[1].ValueEncoding, decodeErrs)
 		})
+	}
+}
+
+// fromEncoding reverses the stream payload encoding of a key or value.
+func fromEncoding(shown, enc string) ([]byte, bool) {
+	switch enc {
+	case "null":
+		return nil, shown == ""
+	case "utf8":
+		return []byte(shown), true
+	case "base64":
+		b, err := base64.StdEncoding.DecodeString(shown)
+		return b, err == nil
+	default:
+		return nil, false
 	}
 }
 
@@ -516,11 +535,17 @@ func TestE2E_Decode_Avro(t *testing.T) {
 	ok := 0
 	for _, m := range msgs {
 		if m.Key == "bad-schema" {
-			t.Logf("unknown schema id is shown as: %q", m.Value)
-			if !strings.Contains(m.Value, "999999") {
-				t.Errorf("bad-schema record: error text does not name the schema id: %q", m.Value)
+			t.Logf("unknown schema id: value %q (%s), decodeError %q", m.Value, m.ValueEncoding, m.DecodeError)
+			if !strings.Contains(m.DecodeError, "999999") {
+				t.Errorf("bad-schema record: decodeError does not name the schema id: %q", m.DecodeError)
+			}
+			if m.ValueEncoding == "avro" || m.ValueEncoding == "" {
+				t.Errorf("bad-schema record: valueEncoding = %q, want the raw bytes (utf8/base64)", m.ValueEncoding)
 			}
 			continue
+		}
+		if m.ValueEncoding != "avro" || m.DecodeError != "" {
+			t.Errorf("offset %d/%d: valueEncoding %q decodeError %q, want avro and none", m.Partition, m.Offset, m.ValueEncoding, m.DecodeError)
 		}
 		var got map[string]any
 		if err := json.Unmarshal([]byte(m.Value), &got); err != nil {
@@ -533,9 +558,10 @@ func TestE2E_Decode_Avro(t *testing.T) {
 			t.Errorf("record %d decoded wrong: %v", id, got)
 			continue
 		}
+		// key stays the lossless raw form; decodedKey carries the Avro JSON.
 		wantKey := fmt.Sprintf("%q", fx.AvroKey(id))
-		if m.Key != wantKey {
-			t.Errorf("record %d key = %q, want decoded %s", id, m.Key, wantKey)
+		if m.DecodedKey != wantKey {
+			t.Errorf("record %d decodedKey = %q, want %s (key %q)", id, m.DecodedKey, wantKey, m.Key)
 		}
 		ok++
 		if id == 2 {
@@ -572,12 +598,15 @@ func TestE2E_Decode_TombstoneVsEmpty(t *testing.T) {
 			empty = &msgs[i]
 		}
 	}
-	if tomb != nil && empty != nil {
-		tj, _ := json.Marshal(tomb.Value)
-		ej, _ := json.Marshal(empty.Value)
-		if string(tj) == string(ej) {
-			t.Errorf("a tombstone (null value) and an empty value are indistinguishable in the stream payload (%s vs %s)", tj, ej)
-		}
+	if tomb == nil || empty == nil {
+		t.Fatalf("fixture records missing: tombstone %v, empty %v", tomb != nil, empty != nil)
+	}
+	t.Logf("tombstone valueEncoding=%q, empty valueEncoding=%q", tomb.ValueEncoding, empty.ValueEncoding)
+	if tomb.ValueEncoding != "null" {
+		t.Errorf("tombstone valueEncoding = %q, want null", tomb.ValueEncoding)
+	}
+	if empty.ValueEncoding != "utf8" {
+		t.Errorf("empty value valueEncoding = %q, want utf8", empty.ValueEncoding)
 	}
 }
 

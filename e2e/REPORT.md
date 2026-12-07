@@ -29,16 +29,25 @@ broker:
 4. **Health checks.** Offline partitions are counted and shown (B5).
 5. **Producing to compacted/Debezium topics.** Empty key = null key, and a tombstone checkbox
    produces a null value (B12).
+6. **Search.** It finishes and says Done, MaxResults is exact, and Avro content is searchable
+   (B8–B10). Results now show even when no stream tab is open (B25, found by the new UI test).
+7. **Stream failures are visible.** A dead broker, a missing group ACL or a broker outage shows
+   a red banner, a toast and a dot on the session tab, naming the broker or error (B11).
+8. **Binary data and nulls.** Keys and values keep their original bytes, with an encoding
+   flag (`null`/`utf8`/`base64`/`avro`). A Schema Registry decode failure no longer destroys
+   the value; it is flagged instead. Tombstones and null keys are distinguishable from empty
+   ones (B13, B18).
+9. **Topic list after create/delete** is up to date without a refresh (B14).
+10. **10,000-message view cap** is shown: "showing latest 10,000 of N received" (B15).
+11. **Deleting a profile or broker** removes all its keychain secrets (B7).
 
 **Still open; don't rely on these yet:**
 
-- **Search.** It never says it has finished, ignores the result limit and cannot see Avro
-  content (B8–B10).
-- **Silent stream failures.** An observer on a dead broker, a consumer without a group ACL,
-  or a broker outage gives no error in the UI (B11).
-- **Binary values with a Schema Registry configured.** Values starting with `0x00` are
-  replaced by an error string (B13).
-- **Secrets left behind.** Deleting a profile or broker leaves secrets in the keychain (B7).
+- **Keychain-less fallback.** `secrets.enc` can be decrypted with world-readable machine data
+  (B6).
+- **Background stream tabs.** Only the active tab receives messages; others drop them while
+  hidden (B26). Consumer-mode Commit can then commit more than the UI showed.
+- **CSV export.** No formula escaping, decoded key missing (B16, B17).
 
 ## How the app is structured
 
@@ -93,10 +102,18 @@ Totals (counts include subtests):
 - **Backend, after the B2/B3/B4/B5/B12 fixes:** 62 pass, 17 fail, 3 skipped
   (`results/backend-tests-after-fixes.log`). The skips are the perf tests and the
   `KEYCHAIN=none` test. No test regressed; every remaining failure is an open bug.
-- **Export:** pass.
-- **No-keychain run:** 2 fail, both expected bugs.
-- **UI** (re-run after the fixes, incl. a new tombstone check): 11 pass, 1 skipped.
-- **Perf:** 5 pass.
+- **Backend, after the second batch (B7, B8–B11, B13–B15, B18):** 81 pass, 1 fail, 3 skipped
+  (`results/backend-tests-after-batch2.log`). The failure is B19 (still open). Tests whose
+  assertions encoded the old behaviour were tightened (exact byte round-trip via the encoding
+  flags, a single non-flapping error status, all four secret kinds on DeleteBroker); new:
+  `Topics_ListFreshAfterCreateDelete`, search on an empty time range and with a caller-chosen
+  session ID.
+- **Export:** pass (re-run with the new message fields).
+- **No-keychain run:** 2 fail, both expected bugs (not re-run).
+- **UI** (after the second batch, incl. new tombstone-display and search checks): 13 pass,
+  1 skipped.
+- **Perf:** UI perf spec 3 pass (incl. the new B11 banner and B15 notice assertions;
+  `results/perf-ui.json`). Backend perf not re-run.
 
 Every failure is an app bug listed below. None is a test flake. Rows marked **FIXED** failed
 in the first run and pass after the fix.
@@ -120,13 +137,13 @@ in the first run and pass after the fix.
 | mTLS: ok / no client cert / cert from rogue CA | PASS | |
 | Unreachable: refused / DNS / blackhole | PASS | Blackhole bounded at 10 s; nothing hangs |
 | Unreachable: ListTopics, GetClusterInfo/Stats, ListAllConsumerGroups, Produce | PASS | ≤15 s each |
-| Unreachable: StartObserver | FAIL | B11. Returns a session, then silence forever |
+| Unreachable: StartObserver | **FIXED** (B11) | Was: a session, then silence forever. Now a `stream-status` error after 10 s: `cannot connect to 10.255.255.1:9092: … i/o timeout` |
 | Saved profiles reconnect (fresh App, same config) | PASS | |
 | **Cluster** | | |
 | Cluster info and stats vs CLI | FAIL (minor) | Topics and partitions match. "Controller" is a random broker, not the KRaft quorum leader (B19) |
 | One broker stopped: stats vs CLI | **FIXED** (B5) | Was: offline 0 vs CLI 2, total 30 vs 32. Now offline 2, URP 26, total 32 (all = CLI). Topic detail shows the offline partitions with leader -1 |
 | One broker stopped: observer on 60k topic | PASS | 60,000/60,000 unique, 0 duplicates |
-| Broker SIGKILLed mid-stream (backend) | PASS | 9,138/9,138 acked messages observed; longest stall 7.4 s |
+| Broker SIGKILLed mid-stream (backend) | PASS | 9,138/9,138 acked messages observed; longest stall 7.4 s. After the B11 fix: exactly one error status naming `localhost:19093`, no flapping |
 | Broker count after a stop | PASS | Drops to 2 once the controller fences the broker (8.6 s; `broker.session.timeout.ms` = 9 s). Not an app bug |
 | **Topics** | | |
 | List vs `kafka-topics.sh` (incl. 60k message count) | PASS | |
@@ -135,6 +152,7 @@ in the first run and pass after the fix.
 | Alter configs (invalid value / unknown key) | **FIXED** (B2) | Was: success, nothing changed. Now e.g. `INVALID_CONFIG: … Unknown topic config name: no.such.config` |
 | Create errors (duplicate, RF > brokers, bad name), delete missing | PASS | Clear messages |
 | Delete → CLI | PASS | |
+| `ListTopics` right after create/delete, 5 rounds | **FIXED** (B14) | 0 stale listings. Create/Delete now wait (≤5 s) until the listing reflects the change and cache that listing |
 | Topic created outside the app shows after refresh | PASS | Within the KRaft propagation delay |
 | Edit broker address → subsequent calls | **FIXED** (B3) | Was: still talked to the old cluster. Now the new one |
 | Topic config `ReadOnly`/`IsDefault` | NOTE | B21 |
@@ -146,21 +164,22 @@ in the first run and pass after the fix.
 | **Observer / consumer** | | |
 | **Observer creates no group and commits nothing** | **PASS** | Group list unchanged, `__consumer_offsets` end offset unchanged (backend + UI) |
 | Observer works without any group ACL (SCRAM reader) | PASS | |
-| Consumer mode without group ACL | FAIL | B11. Silent: no messages, no error event |
+| Consumer mode without group ACL | **FIXED** (B11) | Was: silent. Now an error status `GROUP_AUTHORIZATION_FAILED: Not authorized to access group` |
 | Consumer commits only on Commit | PASS | Nothing committed after 6 s. Commit = log-end offsets; restart doesn't redeliver; leaves the group promptly |
 | Consumer stopped without Commit | PASS | No offsets written |
 | Seek to timestamp: middle, between messages, before first, after last, multi-partition | PASS | |
 | Regex / substring filter (UI) | PASS | 67/200 "purchase" |
 | **Decoding** | | |
-| Binary / non-UTF-8 without SR | PASS | Base64, losslessly recoverable |
-| Binary with SR configured | FAIL | B13. 10/50 values starting with `0x00` replaced by an error string |
-| Avro via SR (100 records + unknown schema id) | PASS | Union rendered as `{"string":…}`, timestamp-millis as a number; bad id gives a readable error |
-| Tombstone vs empty value, null vs empty key | FAIL (low) | B18. Indistinguishable |
+| Binary / non-UTF-8 without SR | PASS | Base64 with `valueEncoding: base64`; every key/value round-trips byte-exact |
+| Binary with SR configured | **FIXED** (B13) | Was: 10/50 values starting with `0x00` replaced by an error string. Now all 50 round-trip; those 10 carry `decodeError` (warning icon in the UI) |
+| Avro via SR (100 records + unknown schema id) | PASS | Union rendered as `{"string":…}`, timestamp-millis as a number. `key` is now the raw bytes and `decodedKey` the Avro JSON (was: decoded JSON in `key` with SR, raw without). Bad id: raw bytes + `decodeError: … Schema 999999 not found` |
+| Tombstone vs empty value, null vs empty key | **FIXED** (B18) | `valueEncoding`/`keyEncoding` = `null` vs `utf8`. UI shows "null (tombstone)" vs "empty" (screenshot 09c) |
 | **Search** | | |
-| Regex key, substring value, key+value, 60k regex, sparse partitions | FAIL | B8. Correct matches, but **Done is never reported** |
-| Timestamp window | PASS | |
-| MaxResults = 5 | FAIL | B9. 19,952 results |
-| Avro value content | FAIL | B10. 0/100 |
+| Regex key, substring value, key+value, 60k regex, sparse partitions | **FIXED** (B8) | Was: Done never reported. Now Done in ~110 ms (60k regex: 60,000 scanned, 10 matches) |
+| Timestamp window; empty time range | PASS | Empty range finishes at once with 0 matches |
+| MaxResults = 5 | **FIXED** (B9) | Was: 19,952. Now exactly 5 (5 scanned) |
+| Avro value content | **FIXED** (B10) | Was: 0/100. Now 100/100, matched on the decoded JSON |
+| Caller-chosen session ID (`SearchRequest.sessionId`) | PASS (new) | Used by the UI so it subscribes before the scan starts |
 | Invalid regex | PASS | Clear error |
 | **Export** | | |
 | JSON (5 datasets incl. Avro, binary, CSV-hostile text) | PASS | Round-trips exactly |
@@ -180,7 +199,7 @@ in the first run and pass after the fix.
 | Truststore passwords | **FIXED** (B4) | Was: plaintext in `profiles.json` and in a no-secrets export. Now keychain only |
 | Legacy plaintext truststore passwords in `profiles.json` | PASS (new) | Moved to the keychain on load and removed from the file; the migrated TLS broker still connects |
 | `ExportSettings(includeSecrets=true)` | PASS (by design) | Plaintext, file mode 0600 |
-| DeleteProfile / DeleteBroker remove secrets | FAIL | B7. Named-credential and truststore secrets left in the keychain |
+| DeleteProfile / DeleteBroker remove secrets | **FIXED** (B7) | Was: named-credential and truststore secrets left behind. Now all four kinds (named credential, truststore, SR, SR truststore) are removed, checked for both calls |
 | Keychain unavailable → `secrets.enc` | FAIL | B6. Decrypted using only world-readable machine data |
 | Secrets in logs (all test logs + config dirs grepped for unique markers) | PASS | 0 hits |
 | **Resources** | | |
@@ -190,13 +209,17 @@ in the first run and pass after the fix.
 | Unreachable broker shows an error | PASS | 03, `broker unreachable: … connection refused` |
 | Second profile with a SCRAM broker; switch profiles (popover + ⌘K) | PASS | 04–05. Brokers scoped per profile |
 | Browse topics = CLI list; filter | PASS | 06–07 |
-| Create topic (4p/RF2 → CLI) | PASS + FINDING | 08/08b. B14: list stale after create/delete |
+| Create topic (4p/RF2 → CLI) | **FIXED** (B14) | 08. Was: missing from the list until a manual refresh. Now listed at once (asserted) |
 | Produce key/value/header/unicode → console consumer | PASS | 09 |
 | Produce tombstone from the dialog → console consumer shows null | PASS | 09b (after the B12 fix) |
+| Stream shows the tombstone as "null (tombstone)" (row + detail) | PASS (new) | 09c (B18) |
+| Search from the topic menu: Done, exact count (3) | **FIXED** (B8, B25) | 11c. Was: results pane never appeared without an open stream tab (B25) |
 | Observe from beginning (200), filter (67/200), no group / no commits | PASS | 10–11 |
 | Export | SKIPPED | Native macOS save sheet can't be driven from the browser. Menu verified (11b); content verified by `export-check.mjs` |
 | Consumer-group lag (100, per partition = CLI), members | PASS | 12 |
-| Delete topic → CLI | PASS | 13/13b |
+| Delete topic → CLI | **FIXED** (B14) | 13. Gone from the list at once (asserted) |
+| Observe 60k: cap notice (perf spec) | **FIXED** (B15) | "showing latest 10,000 of 60,000 received" |
+| Broker killed mid-stream: indicator (perf spec) | **FIXED** (B11) | Banner 0.5 s after the kill, naming `localhost:19093`; red dot on the tab (perf-03). No loss: 8,000 = log end |
 
 ## Bugs
 
@@ -212,24 +235,26 @@ Repro tests are in `e2e/backend/` (prefix `TestE2E_`).
 | B4 | High — **fixed `17aa5b6`** | Truststore passwords stored in plaintext | `Credentials_NoPlaintextSecrets`; grep `profiles.json` | Keychain only (README: "never written to disk") | Broker and SR truststore passwords in `profiles.json` and in `ExportSettings(includeSecrets=false)` | `profile.TLSConfig.TruststorePassword` has JSON tag `truststorePassword`. `BrokerFormDialog.tsx` sends it; `AddBroker`/`UpdateBroker`/`ExportSettings` in `app.go` don't clear it. Use `json:"-"` or strip before save |
 | B5 | High — **fixed `21d30d1`** | Offline partitions invisible | `Cluster_BrokerDown`: stop a broker hosting RF1 partitions | Offline = 2 | Offline = 0, and those partitions disappear from totals (30 vs 32) | `internal/broker/meta.go` `GetClusterStats`/`GetTopicMetadata`: `if p.Err != nil { continue }` skips exactly the `LEADER_NOT_AVAILABLE` partitions. Count them as offline |
 | B6 | Medium | File-store fallback is not real protection | `KEYCHAIN=none … -run TestE2E_SecretFileStore` | Secrets protected, or a visible warning | `secrets.enc` decrypted by another process using only world-readable machine data. Fallback is silent (one WARN log line) | `internal/profile/secret_store.go` `deriveKey`/`machineID`. Tell the user and/or require a passphrase |
-| B7 | Medium | Deleting a profile/broker leaves secrets in the keychain | `Credentials_NoPlaintextSecrets` (orphans), `Credentials_DeleteBrokerCleansKeychain` | All secrets removed | Named-credential, truststore and SR-truststore entries remain | `app.go` `DeleteProfile` (only `DeletePassword` + `DeleteSchemaRegistryPassword`), `DeleteBroker` (no named credentials) |
-| B8 | Medium | Search never finishes | `TestE2E_Search` (7 of 8 cases) | `Done` after reaching end offsets | Spinner forever. A partition is marked done only when a record with offset ≥ end arrives; empty partitions and partitions whose last offset is end−1 never are | `internal/search/search.go` scan loop: compare against `end-1` and pre-mark empty partitions |
-| B9 | Medium | MaxResults ignored | Search `payload` with MaxResults 5 on 60k | 5 | 19,952 | `search.go`: limit checked only after a whole fetch batch |
-| B10 | Medium | Search can't find Avro content | Search `customer-0` on `e2e.avro` with SR | 100 | 0 | `search.go` matches raw bytes (base64 for non-UTF-8) and never decodes |
-| B11 | Medium | Stream failures are silent | `Connect_UnreachableNeverHangs/StartObserver`; consumer without group ACL; UI broker kill | Error event / toast | Session returned, no messages, no error. Errors go only to `slog`. During a broker outage the UI shows nothing for 8 s | `internal/stream/observer.go`, `consumer.go` `pollLoop`: emit `fetch.Errors()` as an error event |
+| B7 | Medium — **fixed `e90f942`** | Deleting a profile/broker leaves secrets in the keychain | `Credentials_NoPlaintextSecrets` (orphans), `Credentials_DeleteBrokerCleansKeychain` | All secrets removed | Named-credential, truststore and SR-truststore entries remain | `app.go` `DeleteProfile` (only `DeletePassword` + `DeleteSchemaRegistryPassword`), `DeleteBroker` (no named credentials) |
+| B8 | Medium — **fixed `33acee4`** | Search never finishes | `TestE2E_Search` (7 of 8 cases) | `Done` after reaching end offsets | Spinner forever. A partition is marked done only when a record with offset ≥ end arrives; empty partitions and partitions whose last offset is end−1 never are | `internal/search/search.go` scan loop: compare against `end-1` and pre-mark empty partitions |
+| B9 | Medium — **fixed `33acee4`** | MaxResults ignored | Search `payload` with MaxResults 5 on 60k | 5 | 19,952 | `search.go`: limit checked only after a whole fetch batch |
+| B10 | Medium — **fixed `33acee4`** | Search can't find Avro content | Search `customer-0` on `e2e.avro` with SR | 100 | 0 | `search.go` matches raw bytes (base64 for non-UTF-8) and never decodes |
+| B11 | Medium — **fixed `20355e8`** | Stream failures are silent | `Connect_UnreachableNeverHangs/StartObserver`; consumer without group ACL; UI broker kill | Error event / toast | Session returned, no messages, no error. Errors go only to `slog`. During a broker outage the UI shows nothing for 8 s | `internal/stream/observer.go`, `consumer.go` `pollLoop`: emit `fetch.Errors()` as an error event |
 | B12 | Medium — **fixed `f853f06`** | Can't produce null keys or tombstones | `Produce_EmptyKeyIsNull`, `Produce_Tombstone` | Empty key → null (round-robin); empty value or a checkbox → tombstone | `Key: []byte("")` gives all keyless records one partition; never a tombstone. Bad for compacted/Debezium topics | `internal/broker/producer.go` `ProduceMessage`; `ProduceDialog.tsx` (add "null key" / "tombstone" toggles) |
-| B13 | Medium | With SR configured, non-Avro binary is destroyed | `Decode_BinaryNonUTF8/with-registry` | Fall back to raw bytes when the schema id is unknown | 10/50 values become `[avro decode error…]`; original bytes unrecoverable. Keys: hex with SR, base64 without, no encoding flag | `internal/stream/manager.go` `buildDecode` |
-| B14 | Medium | Topic list stale after create/delete | UI `create topic` / `delete topic` | List updates | In every full UI run the new topic was missing, or the deleted one still listed (stats bar says "Topics: 9" while 10 are listed) until a manual refresh / 30 s TTL. The list is re-fetched immediately after the admin call, before the answering broker has applied the KRaft metadata change, and is then cached | `app.go` `CreateTopic`/`DeleteTopic` + `TopicsTab.tsx` `handleTopicCreated`/`Deleted`: retry until the topic is (not) present, or patch the list locally |
-| B15 | Medium | Messages silently dropped beyond 10,000 | Observe the 60k topic | README: "50 000+ messages" | UI shows `(10,000)` with no hint that 50,000 were dropped; export only covers the buffer | `frontend/src/entities/session/model/store.ts` `MAX_MESSAGES = 10_000` |
+| B13 | Medium — **fixed `20355e8`** | With SR configured, non-Avro binary is destroyed | `Decode_BinaryNonUTF8/with-registry` | Fall back to raw bytes when the schema id is unknown | 10/50 values become `[avro decode error…]`; original bytes unrecoverable. Keys: hex with SR, base64 without, no encoding flag | `internal/stream/manager.go` `buildDecode` |
+| B14 | Medium — **fixed `1688a1f`** | Topic list stale after create/delete | UI `create topic` / `delete topic` | List updates | In every full UI run the new topic was missing, or the deleted one still listed (stats bar says "Topics: 9" while 10 are listed) until a manual refresh / 30 s TTL. The list is re-fetched immediately after the admin call, before the answering broker has applied the KRaft metadata change, and is then cached | `app.go` `CreateTopic`/`DeleteTopic` + `TopicsTab.tsx` `handleTopicCreated`/`Deleted`: retry until the topic is (not) present, or patch the list locally |
+| B15 | Medium — **fixed `20355e8`** (indicator only) | Messages silently dropped beyond 10,000 | Observe the 60k topic | README: "50 000+ messages" | UI shows `(10,000)` with no hint that 50,000 were dropped; export only covers the buffer | `frontend/src/entities/session/model/store.ts` `MAX_MESSAGES = 10_000` |
 | B16 | Low | CSV formula injection | `verify-export.py` | Cells starting with `= + - @` escaped | Written verbatim (`=HYPERLINK(…)` executes in Excel/Sheets) | `frontend/src/shared/lib/exportMessages.ts` |
 | B17 | Low | Decoded key not exported to CSV | `verify-export.py` | | Only the raw key | `exportMessages.ts` |
-| B18 | Low | Null vs empty indistinguishable | `Decode_TombstoneVsEmpty` | Flag | `""` for both key and value | `internal/stream` `KafkaMessage` |
+| B18 | Low — **fixed `20355e8`** | Null vs empty indistinguishable | `Decode_TombstoneVsEmpty` | Flag | `""` for both key and value | `internal/stream` `KafkaMessage` |
 | B19 | Low | "Controller" wrong under KRaft | `Cluster_InfoMatchesBroker` | Quorum leader | Whatever broker answered metadata | `internal/broker/meta.go` cluster info (use `DescribeQuorum`) |
 | B20 | Low | Misleading error text | Connect / Groups tests (`ERRMSG[…]` lines) | | Auth failures prefixed `broker unreachable:`. Produce to a dead broker: `context deadline exceeded`. Reset on an active group: `UNKNOWN_MEMBER_ID` (should say "group has active members") | `app.go` error wrapping; `ResetConsumerGroup` |
 | B21 | Low | Topic config flags | `Topics_CreateAlterDelete` | | `ReadOnly` hard-coded false; `IsDefault` only for `DEFAULT_CONFIG` source | `internal/broker/meta.go` `GetTopicConfig` |
 | B22 | Low | Topic list not virtualized | UI perf, 529 topics | | 69.5k DOM nodes, +70 MB JS heap; fine at 500, will degrade at thousands | `widgets/broker-dashboard/ui/TopicsTab.tsx` |
 | B23 | Low | Truststore handling leaks | Code + `$TMPDIR` | | A temp PEM dir is created on every TLS client build and never removed (6 left after the suite). The truststore password is on the `keytool`/`openssl` argv, visible in `ps` | `internal/tlsutil/tls_jks.go`, `internal/broker/factory.go` `buildTLS` |
 | B24 | Low | Repo hygiene | Phase 1 | | 0 tests, broken lint script, 11 un-gofmt'd files, no CI build on macOS/Linux (which is how B1 shipped) | — |
+| B25 | Medium — **fixed `33acee4`** | Search results invisible when no stream tab is open | UI `search finishes (Done)…` (found when B8 was fixed) | Results pane opens | Nothing appears; the search runs unseen. A fast search also finished before the pane subscribed, so its matches and Done were lost | `pages/main/ui/MainPage.tsx` shows the session area only for stream sessions; `SearchResultsPane` subscribed after `StartSearch` returned and only while its tab was active |
+| B26 | Medium (open) | Background stream tabs drop messages | Code review (Phase 6) | All sessions keep receiving | `StreamPane` subscribes to `stream:<id>` only for the active session; messages for other tabs are emitted and lost. Consumer-mode Commit still commits what the backend fetched | `widgets/stream-pane/ui/StreamPane.tsx`. Subscribe per session (as `SessionTabBar` now does for status) |
 
 ## Performance
 
@@ -247,7 +272,7 @@ so UI numbers are indicative.
 | Stream 60k (UI) | First row **3.1 s** after Start (event flood over IPC); count settles at the 10,000 cap after **3.7 s**. Go RSS 64 → 125 MB peak → 111 MB. JS heap 64 MB after |
 | UI responsiveness while ingesting 60k | Click → popover open **0.6 s**. Max frame gap 33 ms, 0 long tasks. Scrolling the 10k list: max frame gap 17 ms |
 | Broker SIGKILL mid-stream, backend (producer at full speed) | No loss (9,138/9,138), max stall **7.4 s** |
-| Broker SIGKILL mid-stream, UI (200 msg/s, acks=all; killed at 10 s, restarted at 30 s) | No loss (8,000 = log end), max UI stall **8.1 s**, **no toast or indicator shown** (B11) |
+| Broker SIGKILL mid-stream, UI (200 msg/s, acks=all; killed at 10 s, restarted at 30 s) | No loss (8,000 = log end), max UI stall **8.3 s**. Before the B11 fix no indicator was shown; now the banner appears **0.5 s** after the kill |
 | Goroutines across 16 sessions × 3 rounds | 6 → 188 → 6, no leak |
 
 Not measured on the built binary: memory while streaming 60k inside the native WKWebView
@@ -276,7 +301,8 @@ From reading the code (not all exercised):
   - `stream.Manager.Stop` (`internal/stream/manager.go:196`) deletes the session but never
     prunes `brokerSessions`, so that map grows for the life of the app.
 - **Context and errors**
-  - Stream poll loops log fetch errors and keep going, which causes B11.
+  - Stream poll loops logged fetch errors and kept going, which caused B11 (fixed: errors
+    and failed broker connections are now emitted as `stream-status:<id>` events).
   - Per-resource errors from kadm responses are ignored in `AlterTopicConfig` (B2) and
     partition errors in stats (B5). Other admin calls check them.
 - **Consumer commit semantics.** `Commit` commits everything fetched and marked by the
@@ -296,6 +322,10 @@ From reading the code (not all exercised):
 - **Defaults.** `InsecureSkipVerify` is opt-in, good. The update check calls `api.github.com`
   on every start, with no opt-out. There is no per-profile read-only mode.
 - **Secrets.** See B4, B6, B7 and B23.
+- **Events emitted before the UI subscribes are lost.** Wails events are fire-and-forget.
+  Search now avoids this by letting the frontend choose the session ID (B8/B25 fix). Streams
+  still subscribe after `StartObserver` returns, but they also emit a status error repeatedly
+  (every ≤10 s while it persists), so a first missed one is caught up.
 
 ## Missing features for a Kafka / Debezium operator
 
@@ -359,6 +389,46 @@ Each fix is its own commit and touches only app source, so it can be cherry-pick
     secret setter.
   - Behaviour note: stream sessions already running keep the connection they were started
     with.
+
+Second batch (branch `fixes-batch-2`):
+
+- **`20355e8` fix(stream): report stream failures, keep raw key/value bytes, show the
+  view cap (B11, B13, B18, B15).** One commit, because all four change the same stream
+  payload, poll loops and `StreamPane`.
+  - New `internal/stream/health.go`. A franz-go `OnBrokerConnect` hook (dial/TLS/SASL
+    failures never reach `PollFetches`) plus fetch errors become `stream-status:<id>` events
+    `{state, error, since}`. The same error is re-sent at most every 10 s; the state clears
+    after 30 s without failures. It does not clear on records, because with one broker down
+    the others keep delivering and that would flap.
+  - `KafkaMessage`: `key`/`value` are lossless (UTF-8 or base64). New `keyEncoding` /
+    `valueEncoding` (`null`/`utf8`/`base64`/`avro`) and `decodeError`. `decodedKey` = Avro
+    JSON, else hex for binary keys. When an SR decode fails the original bytes are kept.
+    Behaviour change: with SR, `key` used to hold the decoded Avro key; that is now in
+    `decodedKey` (the UI already displayed `decodedKey` first).
+  - New `stream.NewRecordDecoder`, shared with search.
+  - UI: status per session in the session store; `SessionTabBar` subscribes to every
+    session's status (red dot + toast on a new problem); `StreamPane` banner. Message row and
+    detail show "null (tombstone)" vs "empty", encoding badges and decode-error warnings. The
+    header shows "showing latest 10,000 of N received" (B15: the cap itself is unchanged).
+- **`33acee4` fix(search): finish scans, enforce limits per record, match decoded
+  values; show results without a stream tab (B8, B9, B10, B25).**
+  - `internal/search/search.go`: only partitions with records in [start, end) are consumed;
+    one is done when its record at `end-1` arrives; empty ranges finish at once. MaxResults
+    and MaxScan are checked per record. Matching runs on the decoded payload (Avro via SR).
+    A scan that receives nothing for 10 s before reaching the end stops with an error
+    instead of spinning (e.g. transaction markers at the end, broker gone).
+  - `SearchMatch` is now `stream.KafkaMessage` (same fields as streams).
+  - `SearchRequest.sessionId` (optional): the UI picks the ID, subscribes, then starts the
+    scan (`features/topic-search/lib/searchEvents.ts`), so a scan finishing in milliseconds
+    is not lost and hidden search tabs keep receiving.
+  - `MainPage.tsx` shows the session area for search sessions too.
+  - `wailsjs` models updated.
+- **`1688a1f` fix(topics): topic list reflects create/delete immediately (B14).**
+  `broker.WaitForTopicListed` polls until the topic is (not) listed, ≤5 s; `app.go` caches
+  that listing, so the UI's re-fetch gets it. On timeout the cache is just invalidated.
+- **`e90f942` fix(app): delete every keychain secret of a deleted broker or profile
+  (B7).** New `deleteBrokerSecrets` (SASL, each named credential, truststore, SR, SR
+  truststore) used by `DeleteBroker` and `DeleteProfile`.
 
 Everything else is under `e2e/`.
 

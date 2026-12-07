@@ -203,15 +203,21 @@ func TestE2E_Connect_UnreachableNeverHangs(t *testing.T) {
 			return // synchronous error: good
 		}
 		defer ta.StopSession(sid)
-		time.Sleep(15 * time.Second)
-		var errorEvents []string
-		for _, n := range ta.events.names() {
-			if strings.Contains(n, sid) && !strings.HasPrefix(n, "stream:") {
-				errorEvents = append(errorEvents, n)
+		start := time.Now()
+		st, ok := ta.events.waitStreamError(sid, 20*time.Second)
+		if !ok {
+			var other []string
+			for _, n := range ta.events.names() {
+				if strings.Contains(n, sid) && !strings.HasPrefix(n, "stream:") {
+					other = append(other, n)
+				}
 			}
+			t.Errorf("StartObserver on an unreachable broker returned session %s with no error status after 20s (other events: %v): the UI just shows an empty stream", sid, other)
+			return
 		}
-		if len(errorEvents) == 0 {
-			t.Errorf("StartObserver on an unreachable broker returned session %s with no error and no error event after 15s: the UI just shows an empty stream", sid)
+		t.Logf("error status after %s: %q", time.Since(start).Round(time.Millisecond), st.Error)
+		if !strings.Contains(st.Error, "10.255.255.1") {
+			t.Errorf("error status does not name the unreachable address: %q", st.Error)
 		}
 	})
 }

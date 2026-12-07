@@ -291,6 +291,34 @@ func TestE2E_Cluster_MidStreamBrokerLoss(t *testing.T) {
 	if len(uniq) < want {
 		t.Errorf("observer is missing %d acknowledged messages after a broker crash", want-len(uniq))
 	}
+
+	// B11: the crash must be reported, once, while the other brokers keep delivering.
+	sts := ta.events.streamStatuses(sid)
+	errs, oks := 0, 0
+	for _, st := range sts {
+		switch st.State {
+		case "error":
+			errs++
+		case "ok":
+			oks++
+		}
+	}
+	t.Logf("status events: %d error, %d ok; first: %+v", errs, oks, firstOr(sts))
+	if errs == 0 {
+		t.Errorf("broker crash produced no error status event")
+	} else if !strings.Contains(sts[0].Error, ":19093") {
+		t.Errorf("first error status does not name the crashed broker (:19093): %q", sts[0].Error)
+	}
+	if oks > 1 {
+		t.Errorf("status flapped: %d error / %d ok events for one outage", errs, oks)
+	}
+}
+
+func firstOr[T any](s []T) (zero T) {
+	if len(s) > 0 {
+		return s[0]
+	}
+	return zero
 }
 
 func restartBroker(t *testing.T, container string) {

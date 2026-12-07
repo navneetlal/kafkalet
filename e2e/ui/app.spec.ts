@@ -184,6 +184,7 @@ test('create topic → broker has it with the requested partitions', async () =>
   const desc = kafka('kafka-topics.sh', '--describe', '--topic', TOPIC)
   expect(desc).toMatch(/PartitionCount:\s*4/)
   expect(desc).toMatch(/ReplicationFactor:\s*2/)
+  expect(shownAtOnce, 'B14: created topic listed without a manual refresh').toBe(true)
 })
 
 async function topicMenu(topic: string, item: string) {
@@ -231,6 +232,36 @@ test('produce tombstone (null value) for the same key', async () => {
   kafka('kafka-consumer-groups.sh', '--delete', '--group', `e2e.ui.verify2.${RUN}`)
   console.log('CLI consumed:', out.trim())
   expect(out.trim().split('\n').pop()).toBe('k-ui-1|<NULL>')
+})
+
+test('stream shows a tombstone as null, distinct from an empty value', async () => {
+  await page.getByText(TOPIC, { exact: true }).click()
+  const dlg = page.getByRole('dialog', { name: /Observe Topic/ })
+  await dlg.getByText('From beginning').click()
+  await dlg.getByRole('button', { name: 'Start Observing' }).click()
+  await expect(streamCount(page)).toHaveText('(2)', { timeout: 30_000 })
+  await expect(page.getByText('null (tombstone)')).toBeVisible()
+  await page.getByText('null (tombstone)').click()
+  const detail = page.getByRole('dialog', { name: /Message Detail/ })
+  await expect(detail.getByText('null (tombstone)')).toBeVisible()
+  await shot(page, '09c-stream-tombstone')
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: 'Stop session' }).click()
+})
+
+test('search finishes (Done) with the exact match count', async () => {
+  await topicMenu('e2e.json', 'Search')
+  const dlg = page.getByRole('dialog', { name: /Search Topic/ })
+  await dlg.getByPlaceholder('Substring...').nth(0).fill('user-00')
+  await dlg.getByPlaceholder('Substring...').nth(1).fill('purchase')
+  await dlg.getByRole('button', { name: 'Start Search' }).click()
+  await expect(dlg).toBeHidden()
+  // A 200-message topic is scanned in milliseconds: the results and the final
+  // Done must still reach the UI (it subscribes before the scan starts).
+  await expect(page.getByText('Done', { exact: true })).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByText('Matches: 3')).toBeVisible()
+  await shot(page, '11c-search-done')
+  await page.getByRole('button', { name: 'Close search' }).click()
 })
 
 test('observe (from beginning) creates no group and no commits; filter works', async () => {
@@ -299,6 +330,7 @@ test('delete topic → gone on the broker', async () => {
     console.log('FINDING: deleted topic still listed 5s after Delete')
     await shot(page, '13b-deleted-topic-still-listed')
   }
+  expect(goneAtOnce, 'B14: deleted topic removed without a manual refresh').toBe(true)
 })
 
 test('cluster stats bar renders', async () => {
