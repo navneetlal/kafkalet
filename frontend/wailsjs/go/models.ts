@@ -231,6 +231,7 @@ export namespace broker {
 	    leader: number;
 	    replicas: number[];
 	    isr: number[];
+	    error?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new PartitionMetadata(source);
@@ -242,6 +243,7 @@ export namespace broker {
 	        this.leader = source["leader"];
 	        this.replicas = source["replicas"];
 	        this.isr = source["isr"];
+	        this.error = source["error"];
 	    }
 	}
 	export class ProduceHeader {
@@ -263,6 +265,7 @@ export namespace broker {
 	    partition: number;
 	    key: string;
 	    value: string;
+	    nullValue: boolean;
 	    headers: ProduceHeader[];
 	
 	    static createFrom(source: any = {}) {
@@ -275,6 +278,7 @@ export namespace broker {
 	        this.partition = source["partition"];
 	        this.key = source["key"];
 	        this.value = source["value"];
+	        this.nullValue = source["nullValue"];
 	        this.headers = this.convertValues(source["headers"], ProduceHeader);
 	    }
 	
