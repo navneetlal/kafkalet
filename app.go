@@ -204,8 +204,7 @@ func (a *App) UpdateProfile(p profile.Profile) error {
 func (a *App) DeleteProfile(id string) error {
 	if p, err := a.profileStore.Get(id); err == nil {
 		for _, b := range p.Brokers {
-			_ = profile.DeletePassword(id, b.ID)
-			_ = profile.DeleteSchemaRegistryPassword(id, b.ID)
+			deleteBrokerSecrets(id, b)
 		}
 	}
 	return a.profileStore.Delete(id)
@@ -660,19 +659,34 @@ func (a *App) connectionSettingsChanged(profileID, brokerID string) {
 }
 
 func (a *App) DeleteBroker(profileID, brokerID string) error {
-	if err := profile.DeletePassword(profileID, brokerID); err != nil {
-		runtime.LogWarningf(a.ctx, "delete broker password: %v", err)
-	}
-	if err := profile.DeleteTruststorePassword(profileID, brokerID); err != nil {
-		runtime.LogWarningf(a.ctx, "delete truststore password: %v", err)
-	}
-	if err := profile.DeleteSchemaRegistryPassword(profileID, brokerID); err != nil {
-		runtime.LogWarningf(a.ctx, "delete schema registry password: %v", err)
-	}
-	if err := profile.DeleteSchemaRegistryTruststorePassword(profileID, brokerID); err != nil {
-		runtime.LogWarningf(a.ctx, "delete schema registry truststore password: %v", err)
+	if p, err := a.profileStore.Get(profileID); err == nil {
+		for _, b := range p.Brokers {
+			if b.ID == brokerID {
+				deleteBrokerSecrets(profileID, b)
+			}
+		}
 	}
 	return a.profileStore.DeleteBroker(profileID, brokerID)
+}
+
+// deleteBrokerSecrets removes every keychain entry a broker can own: the
+// legacy SASL password, each named credential's password, and the Kafka and
+// Schema Registry truststore / SR basic-auth passwords. Missing entries are
+// fine (the Delete* helpers treat not-found as success); other failures are
+// logged, not returned, so a keychain problem never blocks deleting the broker.
+func deleteBrokerSecrets(profileID string, b profile.Broker) {
+	warn := func(what string, err error) {
+		if err != nil {
+			slog.Warn("delete "+what, "profile", profileID, "broker", b.ID, "err", err)
+		}
+	}
+	warn("broker password", profile.DeletePassword(profileID, b.ID))
+	for _, c := range b.Credentials {
+		warn("named credential password", profile.DeleteNamedCredentialPassword(profileID, b.ID, c.ID))
+	}
+	warn("truststore password", profile.DeleteTruststorePassword(profileID, b.ID))
+	warn("schema registry password", profile.DeleteSchemaRegistryPassword(profileID, b.ID))
+	warn("schema registry truststore password", profile.DeleteSchemaRegistryTruststorePassword(profileID, b.ID))
 }
 
 // The secret setters below are called by the broker form right after
