@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { RefreshCw, Loader2, Plus, ChevronRight, ChevronDown, FolderOpen, Search, Star } from 'lucide-react'
 import { toast } from 'sonner'
 
@@ -53,6 +54,18 @@ interface Props {
   brokerId: string
   brokerName: string
 }
+
+type ListRow =
+  | { kind: 'topic'; key: string; topic: Topic; flatIdx: number; indent: boolean; groupId?: string }
+  | { kind: 'pinned-header'; key: string; count: number }
+  | { kind: 'group-header'; key: string; group: TopicGroup; count: number; collapsed: boolean }
+  | { kind: 'group-empty'; key: string }
+  | { kind: 'ungrouped-header'; key: string; count: number }
+  | { kind: 'no-match'; key: string }
+
+// Initial size estimates; real heights are measured once rows mount.
+const TOPIC_ROW_HEIGHT = 28
+const HEADER_ROW_HEIGHT = 28
 
 export function TopicsTab({ profileId, brokerId, brokerName }: Props) {
   const { profiles } = useProfileStore()
@@ -240,14 +253,50 @@ export function TopicsTab({ profileId, brokerId, brokerName }: Props) {
     await load()
   }
 
-  // Build flat list of visible topics for keyboard nav
-  const flatTopics: Topic[] = [...pinnedFiltered]
-  for (const group of topicGroups) {
-    if (!collapsedGroups.has(group.id)) {
-      flatTopics.push(...filtered.filter((t) => group.topics.includes(t.name) && !pinnedSet.has(t.name)))
-    }
+  // One flat row model (section headers + topic rows) drives both the
+  // virtualized list and keyboard navigation (B22: thousands of topics must
+  // not mean thousands of mounted rows).
+  const rows: ListRow[] = []
+  const flatTopics: Topic[] = []
+  const rowOfFlat: number[] = []
+  const pushTopic = (topic: Topic, section: string, indent: boolean, groupId?: string) => {
+    rowOfFlat.push(rows.length)
+    rows.push({ kind: 'topic', key: `${section}:${topic.name}`, topic, flatIdx: flatTopics.length, indent, groupId })
+    flatTopics.push(topic)
   }
-  flatTopics.push(...mainList)
+  if (pinnedFiltered.length > 0) {
+    rows.push({ kind: 'pinned-header', key: 'h:pinned', count: pinnedFiltered.length })
+    for (const t of pinnedFiltered) pushTopic(t, 'pinned', true)
+  }
+  for (const group of topicGroups) {
+    const groupTopics = filtered.filter((t) => group.topics.includes(t.name) && !pinnedSet.has(t.name))
+    const collapsed = collapsedGroups.has(group.id)
+    rows.push({ kind: 'group-header', key: `h:group:${group.id}`, group, count: groupTopics.length, collapsed })
+    if (collapsed) continue
+    if (groupTopics.length === 0) rows.push({ kind: 'group-empty', key: `e:group:${group.id}` })
+    for (const t of groupTopics) pushTopic(t, `group:${group.id}`, true, group.id)
+  }
+  if ((topicGroups.length > 0 || pinnedFiltered.length > 0) && mainList.length > 0) {
+    rows.push({ kind: 'ungrouped-header', key: 'h:ungrouped', count: mainList.length })
+  }
+  for (const t of mainList) pushTopic(t, 'main', false)
+  if (filtered.length === 0 && search) rows.push({ kind: 'no-match', key: 'no-match' })
+
+  const listRef = useRef<HTMLDivElement>(null)
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => listRef.current,
+    estimateSize: (i) => (rows[i]?.kind === 'topic' ? TOPIC_ROW_HEIGHT : HEADER_ROW_HEIGHT),
+    getItemKey: (i) => rows[i]?.key ?? i,
+    overscan: 12,
+  })
+
+  // Keep the keyboard-focused topic on screen: off-screen rows are not mounted.
+  useEffect(() => {
+    const row = rowOfFlat[focusedTopicIndex]
+    if (row != null) virtualizer.scrollToIndex(row, { align: 'auto' })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusedTopicIndex])
 
   const handleTopicListKeyDown = (e: React.KeyboardEvent) => {
     if (flatTopics.length === 0) return
@@ -269,10 +318,9 @@ export function TopicsTab({ profileId, brokerId, brokerName }: Props) {
     }
   }
 
-  const renderTopicRow = (topic: Topic, groupId?: string) => {
-    const flatIdx = flatTopics.indexOf(topic)
+  const renderTopicRow = (topic: Topic, flatIdx: number, groupId?: string) => {
     return (
-      <div key={topic.name} className="group/topic flex items-center">
+      <div className="group/topic flex items-center">
         <div className="flex-1 min-w-0">
           <TopicRow
             topic={topic}
@@ -322,6 +370,60 @@ export function TopicsTab({ profileId, brokerId, brokerName }: Props) {
         )}
       </div>
     )
+  }
+
+  const renderListRow = (row: ListRow, index: number) => {
+    // A section header after the first row carries the gap the old
+    // per-section wrappers (mb-1) gave.
+    const gap = index > 0 ? 'mt-1' : ''
+    switch (row.kind) {
+      case 'topic':
+        return <div className={row.indent ? 'ml-4' : ''}>{renderTopicRow(row.topic, row.flatIdx, row.groupId)}</div>
+      case 'pinned-header':
+        return (
+          <div className={cn('flex items-center gap-1 px-1 py-1', gap)}>
+            <Star className="h-3 w-3 text-yellow-500 fill-yellow-500" />
+            <span className="text-xs font-medium text-foreground/80">Pinned</span>
+            <span className="text-[10px] text-muted-foreground ml-1">({row.count})</span>
+          </div>
+        )
+      case 'group-header':
+        return (
+          <div className={cn('flex items-center gap-1 px-1 py-1', gap)}>
+            <button
+              onClick={() => toggleGroupCollapse(row.group.id)}
+              className="p-0.5 rounded hover:bg-accent/60 text-muted-foreground"
+            >
+              {row.collapsed ? <ChevronRight className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+            </button>
+            <FolderOpen className="h-3 w-3 text-muted-foreground" />
+            <span className="text-xs font-medium text-foreground/80">{row.group.name}</span>
+            <span className="text-[10px] text-muted-foreground ml-1">({row.count})</span>
+            <button
+              onClick={() => handleDeleteGroup(row.group.id)}
+              className="ml-auto p-0.5 rounded text-muted-foreground/50 hover:text-destructive text-[10px] transition-colors"
+              aria-label="Delete group"
+            >
+              &times;
+            </button>
+          </div>
+        )
+      case 'group-empty':
+        return <p className="ml-4 px-2 py-1 text-[10px] text-muted-foreground/60">No topics in group</p>
+      case 'ungrouped-header':
+        return (
+          <div className={cn('flex items-center gap-1 px-1 py-1', gap)}>
+            <span className="text-xs font-medium text-muted-foreground">Ungrouped</span>
+            <span className="text-[10px] text-muted-foreground ml-1">({row.count})</span>
+          </div>
+        )
+      case 'no-match':
+        return (
+          <p className="px-2 py-4 text-center text-xs text-muted-foreground">
+            {regexError ? 'Invalid regex pattern' : `No topics match "${search}"`}
+          </p>
+        )
+    }
   }
 
   return (
@@ -389,8 +491,10 @@ export function TopicsTab({ profileId, brokerId, brokerName }: Props) {
 
       {/* Topic list */}
       <div
+        ref={listRef}
         className="flex-1 overflow-y-auto px-2 pb-2 min-h-0"
         role="listbox"
+        aria-label="Topics"
         tabIndex={0}
         onKeyDown={handleTopicListKeyDown}
         onBlur={() => setFocusedTopicIndex(-1)}
@@ -408,80 +512,19 @@ export function TopicsTab({ profileId, brokerId, brokerName }: Props) {
             </Button>
           </div>
         ) : (
-          <>
-            {/* Pinned topics */}
-            {pinnedFiltered.length > 0 && (
-              <div className="mb-1">
-                <div className="flex items-center gap-1 px-1 py-1">
-                  <Star className="h-3 w-3 text-yellow-500 fill-yellow-500" />
-                  <span className="text-xs font-medium text-foreground/80">Pinned</span>
-                  <span className="text-[10px] text-muted-foreground ml-1">({pinnedFiltered.length})</span>
-                </div>
-                <div className="ml-4">
-                  {pinnedFiltered.map((t) => renderTopicRow(t))}
-                </div>
+          <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
+            {virtualizer.getVirtualItems().map((vi) => (
+              <div
+                key={vi.key}
+                data-index={vi.index}
+                ref={virtualizer.measureElement}
+                className="absolute left-0 top-0 w-full"
+                style={{ transform: `translateY(${vi.start}px)` }}
+              >
+                {renderListRow(rows[vi.index], vi.index)}
               </div>
-            )}
-
-            {/* Named groups */}
-            {topicGroups.map((group) => {
-              const groupTopics = filtered.filter((t) => group.topics.includes(t.name) && !pinnedSet.has(t.name))
-              const isCollapsed = collapsedGroups.has(group.id)
-
-              return (
-                <div key={group.id} className="mb-1">
-                  <div className="flex items-center gap-1 px-1 py-1">
-                    <button
-                      onClick={() => toggleGroupCollapse(group.id)}
-                      className="p-0.5 rounded hover:bg-accent/60 text-muted-foreground"
-                    >
-                      {isCollapsed ? (
-                        <ChevronRight className="h-3 w-3" />
-                      ) : (
-                        <ChevronDown className="h-3 w-3" />
-                      )}
-                    </button>
-                    <FolderOpen className="h-3 w-3 text-muted-foreground" />
-                    <span className="text-xs font-medium text-foreground/80">{group.name}</span>
-                    <span className="text-[10px] text-muted-foreground ml-1">({groupTopics.length})</span>
-                    <button
-                      onClick={() => handleDeleteGroup(group.id)}
-                      className="ml-auto p-0.5 rounded text-muted-foreground/50 hover:text-destructive text-[10px] transition-colors"
-                      aria-label="Delete group"
-                    >
-                      &times;
-                    </button>
-                  </div>
-                  {!isCollapsed && (
-                    <div className="ml-4">
-                      {groupTopics.length === 0 ? (
-                        <p className="px-2 py-1 text-[10px] text-muted-foreground/60">No topics in group</p>
-                      ) : (
-                        groupTopics.map((t) => renderTopicRow(t, group.id))
-                      )}
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-
-            {/* Ungrouped */}
-            {(topicGroups.length > 0 || pinnedFiltered.length > 0) && mainList.length > 0 && (
-              <div className="mb-1">
-                <div className="flex items-center gap-1 px-1 py-1">
-                  <span className="text-xs font-medium text-muted-foreground">Ungrouped</span>
-                  <span className="text-[10px] text-muted-foreground ml-1">({mainList.length})</span>
-                </div>
-              </div>
-            )}
-            {mainList.map((t) => renderTopicRow(t))}
-
-            {filtered.length === 0 && search && (
-              <p className="px-2 py-4 text-center text-xs text-muted-foreground">
-                {regexError ? 'Invalid regex pattern' : `No topics match "${search}"`}
-              </p>
-            )}
-          </>
+            ))}
+          </div>
         )}
       </div>
 
